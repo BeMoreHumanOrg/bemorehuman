@@ -162,8 +162,8 @@ static void populate_ds()
         exit (-1);
     }
 
-    // Create the bind_seg_ds.
-    g_bind_seg_ds = (bb_ind_t *) calloc((unsigned long) BE.num_elts, sizeof(bb_ind_t));
+    // Create the bind_seg_ds. +1 b/c indexing starts at 1
+    g_bind_seg_ds = (bb_ind_t *) calloc((unsigned long) BE.num_elts + 1, sizeof(bb_ind_t));
     if (g_bind_seg_ds == 0)
     {
         syslog(LOG_ERR, "FATAL ERROR: Out of memory when creating bind_seg_ds prior to exporting it.");
@@ -1424,16 +1424,16 @@ bool create_ds()
         return (false);
     }
 
-    // Create the bind_seg.
-    g_bind_seg = (bb_ind_t *) calloc((unsigned long) BE.num_elts, sizeof(bb_ind_t));
+    // Create the bind_seg. +1 b/c indexing starts at 1
+    g_bind_seg = (bb_ind_t *) calloc((unsigned long) BE.num_elts + 1, sizeof(bb_ind_t));
     if (g_bind_seg == 0)
     {
         syslog(LOG_ERR, "FATAL ERROR: Out of memory when creating bind_seg.");
         return (false);
     }
 
-    // Create the bind_seg_ds.
-    g_bind_seg_ds = (bb_ind_t *) calloc((unsigned long) BE.num_elts, sizeof(bb_ind_t));
+    // Create the bind_seg_ds. +1 b/c indexing starts at 1
+    g_bind_seg_ds = (bb_ind_t *) calloc((unsigned long) BE.num_elts + 1, sizeof(bb_ind_t));
     if (g_bind_seg_ds == 0)
     {
         syslog(LOG_ERR, "FATAL ERROR: Out of memory when creating bind_seg_ds.");

@@ -72,32 +72,19 @@ static void init_workingset(size_t num_recs)
 //
 static int predcmp(const void *p1, const void *p2)
 {
-    const prediction_t x = *(const prediction_t *) p1;
-    const prediction_t y = *(const prediction_t *) p2;
+    const prediction_t *x = (const prediction_t *)p1;
+    const prediction_t *y = (const prediction_t *)p2;
 
-    if (x.rating > y.rating)
-    {
-        return (-1);
-    }
-    else
-    {
-        if (x.rating < y.rating)
-        {
-            return (1);
-        }
-        else
-        {
-            // Favor predictions with higher ratingCounts b/c they're a bit stronger.
-            if (x.rating_count > y.rating_count)
-            {
-                return (-1);
-            }
-            else
-            {
-                return (1);
-            }
-        }
-    }
+    // 1. Primary sort: rating (descending)
+    if (x->rating > y->rating) return -1;
+    if (x->rating < y->rating) return 1;
+
+    // 2. Tie-breaker: rating_count (descending)
+    if (x->rating_count > y->rating_count) return -1;
+    if (x->rating_count < y->rating_count) return 1;
+
+    // 3. Complete tie
+    return 0;
 } // end predcmp()
 
 
