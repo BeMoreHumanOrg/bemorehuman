@@ -170,9 +170,6 @@ static void tally(const valence_t *bb,
         // Iterate over, e.g., (1..232,233) given 233 as userRated passed in to Tally()
 
         const bb_ind_t  y_start = bind_seg_ds[user_rated];
-        exp_elt_t user_rated_next = user_rated;
-        while (UINT64_MAX == bind_seg_ds[++user_rated_next].offset)
-            if (user_rated_next == (BE.num_elts - 1)) break;
 
         // Do we have valences with a user_rated in the y position?
         if (y_start.offset != UINT64_MAX)
@@ -197,9 +194,6 @@ static void tally(const valence_t *bb,
         // Here we need to do the (uR, y) valences where y goes from uR+1 to NUM_ELTS.
         // Get the starting point of the fixed x value in the Beast.
         const bb_ind_t  x_start = bind_seg[user_rated];
-        user_rated_next = user_rated;
-        while (UINT64_MAX == bind_seg[++user_rated_next].offset)
-            if (user_rated_next == (BE.num_elts - 1)) break;
 
         // Do we have valences with a user_rated in the x position?
         if (x_start.offset != UINT64_MAX)
