@@ -79,10 +79,13 @@ typedef struct {
     uint8_t pad[3];
 } Rating;
 
+// NOTE: num_rat used to live inside this struct, which made the per-element
+// clear a memset of the whole 97-byte entry — but rat1/rat2 bytes beyond
+// num_rat are never read, so only the count needs zeroing. The count now lives
+// in the compact per-thread g_num_rat[] byte array (1 B/entry) instead.
 typedef struct {
     uint8_t rat1[BYTES_RATN_FOR_VALGEN];
     uint8_t rat2[BYTES_RATN_FOR_VALGEN];
-    int8_t num_rat;
 } pair_t;
 
 typedef struct {
@@ -108,9 +111,12 @@ extern Rating *br, *brds;
 
 // in precursors.c
 extern pair_t *g_pairs[NTHREADS];
+extern uint8_t *g_num_rat[NTHREADS];   // per-element co-rater counts, compact per-thread array
+extern uint64_t g_ncv_count[NTHREADS]; // confident valences emitted per thread
 extern void build_pairs(uint32_t, uint32_t);
 extern void buildValsInit(uint32_t);
 extern void buildValences(uint32_t, uint32_t);
+extern void close_valence_files(uint32_t);
 extern double spearman(int , const uint8_t *);
 
 // in main.c

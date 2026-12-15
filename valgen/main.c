@@ -129,6 +129,7 @@ static void *partial_elements(void *args)
         // Build (x.y) valences & output them to csv.
         buildValences(*myid, el1);
     }
+    close_valence_files(*myid);
     return (void *) NULL;
 } // end partial_elements()
 
@@ -228,6 +229,15 @@ int main(int argc, char **argv)
             syslog(LOG_ERR, "ERROR: Out of memory when creating g_pairs[%d].", i);
             exit(1);
         }
+
+        // Compact per-element co-rater counts (1 byte each) — see the pair_t note in valgen.h.
+        g_num_rat[i] = (uint8_t *) calloc((size_t) BE.num_elts + 1, sizeof(uint8_t));
+
+        if (g_num_rat[i] == 0)
+        {
+            syslog(LOG_ERR, "ERROR: Out of memory when creating g_num_rat[%d].", i);
+            exit(1);
+        }
     } // end for loop across number of threads
 
     // Check if output dir exists and if it doesn't, create it.
@@ -265,6 +275,7 @@ int main(int argc, char **argv)
     {
         // Free the pairs structure we allocated.
         if (g_pairs[i]) free(g_pairs[i]);
+        if (g_num_rat[i]) free(g_num_rat[i]);
 
         // Build the string for the big cat command.
         sprintf(vname, "%s%d ", "valences.out", i);
@@ -283,19 +294,10 @@ int main(int argc, char **argv)
     if (status)
         syslog(LOG_ERR, "status from ---%s--- is %d", couple, status);
 
-    // Create a small file to store the num_confident_valences.
-    // Open the input file.
-    char infile_str[512], outfile_str[512];
-    sprintf(infile_str, "%s/%s", BE.working_dir, "valences.out");
-    FILE *infile = fopen(infile_str, "r");
-    if (infile == NULL)
-    {
-        printf("Error: unable to open input file %s\n. Exiting.", infile_str);
-        syslog(LOG_ERR, "Unable to open file %s", infile_str);
-        exit(-1);
-    }
-
-    // Open the output file.
+    // Create a small file to store the num_confident_valences. The threads
+    // already counted their own emitted valences, so sum those instead of
+    // re-reading and re-counting the merged valences.out.
+    char outfile_str[512];
     sprintf(outfile_str, "%s/%s", BE.working_dir, "num_confident_valences.out");
     FILE *outfile = fopen(outfile_str, "w");
     if (outfile == NULL)
@@ -305,10 +307,9 @@ int main(int argc, char **argv)
         exit(-1);
     }
 
-    // Count each line of the valences file. These are all 't' confident valences.
     long int ncv_lines = 0;
-    while (EOF != ((void)(fscanf(infile, "%*[^\n]")), fscanf(infile,"%*c")))
-       ++ncv_lines;
+    for (i = 0; i < NTHREADS; i++)
+        ncv_lines += (long int) g_ncv_count[i];
 
     printf("num_confident_valences is %li\n", ncv_lines);
     syslog(LOG_INFO, "num_confident_valences is %li", ncv_lines);
@@ -316,8 +317,6 @@ int main(int argc, char **argv)
     // Write the final value of the counter to the output file.
     fprintf(outfile, "%li", ncv_lines);
 
-    // Close the input and output files
-    fclose(infile);
     fclose(outfile);
 
     // Record the end time.

@@ -49,13 +49,19 @@ static double g_BeastConf[MAX_RATN_FOR_VALGEN + 1] =
 //
 
 pair_t *g_pairs[NTHREADS];
+uint8_t *g_num_rat[NTHREADS];             // co-rater counts, one byte per element per thread
+uint64_t g_ncv_count[NTHREADS] = {0};     // confident valences emitted, per thread
 
 static int g_brds_walker[NTHREADS] = {0};
+static FILE *g_vfiles[NTHREADS] = {0};    // per-thread valence output; opened lazily, closed at thread end
 
 void buildValsInit(uint32_t thread)
 {
-    // Zero-out this thread's g_pairs structure based on which thread is active right now.
-    memset(g_pairs[thread], 0, sizeof(pair_t) * (BE.num_elts + 1));
+    // Only the count array needs zeroing: rat1/rat2 bytes beyond num_rat are never
+    // read, so this clears ~num_elts bytes instead of the old whole-struct memset
+    // of ~97*num_elts bytes. The array is compact enough to stay cache-resident,
+    // which also makes buildValences()'s walk cheap.
+    memset(g_num_rat[thread], 0, BE.num_elts + 1);
 } // end buildValsInit()
 
 
@@ -110,7 +116,7 @@ void build_pairs(uint32_t thread, uint32_t x)
             if (el1 != el2)
             {
                 // Find the correct place in the g_pairs structure. it's el2 :)
-                int8_t num_rat = g_pairs[thread][el2].num_rat;
+                uint8_t num_rat = g_num_rat[thread][el2];
 
                 // We are only storing a maximum of (MAX_RATN_FOR_VALGEN) per valence.
                 if (num_rat < MAX_RATN_FOR_VALGEN)
@@ -119,7 +125,7 @@ void build_pairs(uint32_t thread, uint32_t x)
                     g_pairs[thread][el2].rat2[num_rat] = (uint8_t) ra2;
 
                     // Bump the ratings counter.
-                    g_pairs[thread][el2].num_rat++;
+                    g_num_rat[thread][el2] = num_rat + 1;
                 } // end if num_rat < MAX_RATN_FOR_VALGEN
             } // end check we're not doing x,x
 
@@ -308,16 +314,23 @@ void buildValences(uint32_t thread, uint32_t x)
 
     // Stick the thread number on the end of the filename. E.g., 8 threads means 8 output files. No collisions. :)
     char fname[512];
-    sprintf(fname, "%s%s%u", BE.working_dir, "/valences.out", thread);
-    
-    // MUST be "a" and not "w" because these files get written to multiple times.
-    fp2 = fopen(fname,"a");
 
-    if (NULL == fp2)
+    // Open this thread's output file once per thread instead of once per element
+    // (close_valence_files() flushes and closes it when the thread is done).
+    // MUST be "a" and not "w" because these files get written to multiple times.
+    if (NULL == g_vfiles[thread])
     {
-        syslog(LOG_ERR, "ERROR: cannot open output file %s", fname);
-        exit(1);
+        sprintf(fname, "%s%s%u", BE.working_dir, "/valences.out", thread);
+        fp2 = fopen(fname,"a");
+
+        if (NULL == fp2)
+        {
+            syslog(LOG_ERR, "ERROR: cannot open output file %s", fname);
+            exit(1);
+        }
+        g_vfiles[thread] = fp2;
     }
+    fp2 = g_vfiles[thread];
 
     // Get the first one.
     uint32_t el1;
@@ -329,16 +342,16 @@ void buildValences(uint32_t thread, uint32_t x)
     for (elts_walker = 1; elts_walker < BE.num_elts; elts_walker++)
     {
         // Have we found the next y-value that has at least 1 rating?
-        if (g_pairs[thread][elts_walker].num_rat > RATINGS_THRESH) break;
+        if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
     }
 
     // Keep going as long as the y-value is less than the max possible.
     while (elts_walker < BE.num_elts)
     {
         uint32_t el2;
-        int8_t num_rat;
+        uint8_t num_rat;
         el2 = elts_walker;
-        num_rat = g_pairs[thread][elts_walker].num_rat;
+        num_rat = g_num_rat[thread][elts_walker];
 
         // syslog(LOG_INFO, "GH0 el1 %lu, el2 %lu, num_rat %d, thresh %d, index %lu", el1, el2, num_rat, RATINGS_THRESH, index);
 
@@ -352,7 +365,7 @@ void buildValences(uint32_t thread, uint32_t x)
             for (; elts_walker < BE.num_elts; elts_walker++)
             {
                 // Have we found the next y-value that has at least 1 rating?
-                if (g_pairs[thread][elts_walker].num_rat > RATINGS_THRESH) break;
+                if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
             }
             continue;
         } // end if
@@ -452,6 +465,7 @@ void buildValences(uint32_t thread, uint32_t x)
                 num_rat, b, a,
                 spear);
             fwrite(out_buffer, strlen(out_buffer), 1, fp2);
+            g_ncv_count[thread]++;
         }
         // end CSV-appending
 
@@ -460,13 +474,24 @@ void buildValences(uint32_t thread, uint32_t x)
         for (; elts_walker < BE.num_elts; elts_walker++)
         {
             // Have we found the next y-value that has at least 1 rating?
-            if (g_pairs[thread][elts_walker].num_rat > RATINGS_THRESH) break;
+            if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
         }
     } // end while there are more pairs to process, using index
-
-    if (fclose(fp2) != 0)
-    {
-        syslog(LOG_ERR, "Error closing output file.");
-        exit(1);
-    }
 } // end buildValences()
+
+
+void close_valence_files(uint32_t thread)
+{
+    // Flush and close this thread's valence output file. Called once when a
+    // thread finishes its element range, so everything is on disk before main()
+    // merges the per-thread files.
+    if (NULL != g_vfiles[thread])
+    {
+        if (fclose(g_vfiles[thread]) != 0)
+        {
+            syslog(LOG_ERR, "Error closing output file.");
+            exit(1);
+        }
+        g_vfiles[thread] = NULL;
+    }
+} // end close_valence_files()

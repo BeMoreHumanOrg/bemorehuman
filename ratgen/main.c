@@ -4,12 +4,12 @@
 //
 // MIT License
 //
-// Permission is hereby granted, free of charge, to any person obtaining a copy of
-// this software and associated documentation files (the "Software"), to deal in
-// the Software without restriction, including without limitation the rights to
-// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-// of the Software, and to permit persons to whom the Software is furnished to do
-// so, subject to the following conditions:
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
 //
 // The above copyright notice and this permission notice shall be included in all
 // copies or substantial portions of the Software.
@@ -60,51 +60,65 @@
 // -- Find the (max number of events of any particular elt for each person: max_event_count).
 // -- iterate over all distinct elts evented by this person.
 // --- find the (event_count / max_event_count) for each plu
-// --- put that ratio into lookup table for the 32 implicit ratings bands
+// --- map that ratio to one of the 32 implicit rating bands
 // --- we now have an implicit rating for that person / product
 // --- persist the rating info
- 
+
 // To compute a person's rating for a particular element, take event_count / max_event_count. Note that max_event_count will be
-// different for each person. Where does that percentage fall? The majority of hits will likely be in the early buckets below, so apply
-// these rules in order. For example if ratio < 0.03125, that means a rating of 1.
+// different for each person. Where does that percentage fall? The majority of hits will likely be in the early bands. For example
+// if ratio < 0.03125, that means a rating of 1.
 //
-// NOTE: final entry is just something > 1 so that we can satisfy "1 < something" in the event_ratio check.
-static double g_ratio_thresh[32] = {0.03125, 0.0625, 0.09375, 0.125, 0.15625, 0.1875, 0.21875, 0.25, 0.28125, 0.3125,
-                                   0.34375, 0.375, 0.40625, 0.4375, 0.46875, 0.5, 0.53125, 0.5625, 0.59375, 0.625,
-                                   0.65625, 0.6875, 0.71875, 0.75, 0.78125, 0.8152, 0.84375, 0.875, 0.90625, 0.9375,
-                                   0.96875, 1.01};
+// Implicit rating bands: rating k+1 when event_ratio is in [k/32, (k+1)/32), with ratio == 1.0
+// mapping to rating 32. All boundaries are k/32, so the band lookup is exact math: multiplying a
+// float ratio by 32 is an exact exponent bump (no rounding), so truncation of ratio * 32.0 is the
+// band index.
+#define RATING_BANDS 32
 
 //
-// Compare any two events for use as a callback function by qsort.
-// We're sorting by personid, then eltid
+// LSD radix sort of packed 64-bit keys, 4 passes of 16 bits each.
 //
-// Returns -1 if the first personid is less than the second || same person but first elt is less than second
-//          0 if the two personids are the same AND eltids are equal
-//          1 if the first personid is greater than the second || same person but first elt is greater than second
+// Keys are packed as (personid << 32) | eltid, both fields unsigned, so sorting the packed keys
+// yields exactly the ordering the old eventcmp() callback produced. Tie order within equal keys
+// doesn't matter: identical (personid, eltid) pairs collapse into a single freq count downstream.
 //
-int eventcmp(const void* p1, const void* p2)
+// keys and tmp must each hold n uint64_t's. After 4 passes (an even number) the sorted data is
+// back in the buffer *keys originally pointed at.
+//
+static void radix_sort_u64(uint64_t *keys, uint64_t *tmp, uint32_t n)
 {
-    event_t x = *(const event_t *) p1, y = *(const event_t *) p2;
+    uint32_t *count = (uint32_t *) malloc(65536 * sizeof(uint32_t));
+    if (count == NULL)
+    {
+        syslog(LOG_ERR, "Ran out of RAM allocating radix sort counters. Exiting.");
+        exit(-1);
+    }
 
-    // This test is to see if p1 < p2.
-    if ((x.personid < y.personid) || ((x.personid == y.personid) && (x.eltid < y.eltid)))
+    for (int pass = 0; pass < 4; pass++)
     {
-        return (-1);
-    }
-    else
-    {
-        // This test is to see if p1 > p2.
-        if ((x.personid > y.personid) || ((x.personid == y.personid) && (x.eltid > y.eltid)))
+        int shift = pass * 16;
+
+        memset(count, 0, 65536 * sizeof(uint32_t));
+        for (uint32_t i = 0; i < n; i++)
+            count[(keys[i] >> shift) & 0xFFFF]++;
+
+        uint32_t sum = 0;
+        for (int b = 0; b < 65536; b++)
         {
-            return (1);
+            uint32_t c = count[b];
+            count[b] = sum;
+            sum += c;
         }
-        else
-        {
-            // They're the same (x.user = y.user AND x.element = y.element).
-            return (0);
-        }
+
+        for (uint32_t i = 0; i < n; i++)
+            tmp[count[(keys[i] >> shift) & 0xFFFF]++] = keys[i];
+
+        uint64_t *t = keys;
+        keys = tmp;
+        tmp = t;
     }
-} // end eventcmp()
+
+    free(count);
+} // end radix_sort_u64()
 
 int main()
 {
@@ -119,38 +133,48 @@ int main()
 
     // Record the start time:
     start = current_time_millis();
-        
+
     load_config_file();
 
-    int i, j, rating = 0;
+    int rating = 0;
     double event_ratio;
     uint32_t personid, event_count;
-        
+
     FILE *fp;
     char fname[255];
-    char bfr[BUFSIZ];
     uint32_t num_lines = 0;
     uint32_t num_found = 0;
-    
-    strlcpy(bfr, BE.working_dir, sizeof(bfr));
-    strlcat(bfr, "/events.txt", sizeof(bfr));
-    syslog(LOG_INFO, "bfr is ---%s---", bfr);
-    
-    fp = fopen(bfr, "r");
+
+    strlcpy(fname, BE.working_dir, sizeof(fname));
+    strlcat(fname, "/events.txt", sizeof(fname));
+    syslog(LOG_INFO, "fname is ---%s---", fname);
+
+    fp = fopen(fname, "r");
     if (fp == NULL) {
         perror("Error opening events file directly");
         return 1;
     }
 
-    char ch;
+    // Read through the file in chunks to count newlines.
+    size_t cnt_cap = 1 << 20;
+    char *cntbuf = (char *) malloc(cnt_cap);
+    if (cntbuf == NULL)
+    {
+        syslog(LOG_ERR, "Ran out of RAM allocating line-count buffer. Exiting.");
+        exit(-1);
+    }
 
-    // Read through the file character by character to count newlines
-    while ((ch = fgetc(fp)) != EOF) {
-        if (ch == '\n') {
-            num_lines++;
+    size_t nread;
+    while ((nread = fread(cntbuf, 1, cnt_cap, fp)) > 0)
+    {
+        for (size_t k = 0; k < nread; k++)
+        {
+            if (cntbuf[k] == '\n')
+                num_lines++;
         }
     }
 
+    free(cntbuf);
     fclose(fp);
 
     syslog(LOG_INFO, "num_lines is %d", num_lines);
@@ -170,9 +194,9 @@ int main()
         exit(1);
     }
 
-    // Malloc num_lines event_t's
-    event_t *events;
-    events = (event_t *) malloc(num_lines * sizeof(event_t));
+    // Malloc num_lines packed 64-bit event keys: (personid << 32) | eltid
+    uint64_t *events;
+    events = (uint64_t *) malloc(num_lines * sizeof(uint64_t));
     if (events == NULL)
     {
         syslog(LOG_ERR, "Ran out of RAM when allocating events structure with %d elts.", num_lines);
@@ -182,10 +206,8 @@ int main()
     char *line = NULL;
     size_t line_capacity = 0;
     ssize_t line_length;
-    const char delimiter[2] = "\t";
-    char *token;
 
-    // Read the input file and populate the event_t's.
+    // Read the input file and populate the packed event keys.
     while ((line_length = getline(&line, &line_capacity, fp)) != -1)
     {
         // Is the file coming from linux/unix?
@@ -195,29 +217,22 @@ int main()
         if (line_length && (line[line_length - 1] == '\r'))
             line[--line_length] = '\0';
 
-        int token_number = 0;
+        // Parse personid, then eltid after the tab. Same results as the old
+        // strtok/strtol pair for well-formed lines, without strtok's overhead.
+        char *end;
+        long personid_tok = strtol(line, &end, 10);
+        uint64_t key = ((uint64_t) (uint32_t) personid_tok) << 32;
 
-        // Get the first token.
-        token = strtok(line, delimiter);
+        while (*end != '\0' && *end != '\t')
+            end++;
 
-        // Walk through other tokens.
-        while( token != NULL )
+        if (*end == '\t')
         {
-            switch (token_number)
-            {
-                case 0:   // personid
-                    events[num_found].personid = strtol(token, NULL, 10);
-                    break;
-                case 1:   // eltid
-                    events[num_found].eltid = strtol(token, NULL, 10);
-                    break;
-                default:
-                    syslog(LOG_ERR, "ERROR: hit the default case situation when parsing tokens in a line in %s. Why?", fname);
-            }
-            token = strtok(NULL, delimiter);
-            token_number++;
-        } // end while() parsing tokens
+            long eltid_tok = strtol(end + 1, NULL, 10);
+            key |= (uint64_t) (uint32_t) eltid_tok;
+        }
 
+        events[num_found] = key;
         num_found++;
         if (num_found > num_lines)
         {
@@ -234,8 +249,15 @@ int main()
         exit(-1);
     }
 
-    // Sort events by personid, then productid
-    qsort(events, num_found, sizeof(event_t), eventcmp);
+    // Sort keys by personid, then eltid (radix sort on the packed keys).
+    uint64_t *sorted_tmp = (uint64_t *) malloc((num_found ? num_found : 1) * sizeof(uint64_t));
+    if (sorted_tmp == NULL)
+    {
+        syslog(LOG_ERR, "Ran out of RAM allocating radix sort scratch. Exiting.");
+        exit(-1);
+    }
+    radix_sort_u64(events, sorted_tmp, num_found);
+    free(sorted_tmp);
 
     // Set up ratings output file.
     strlcpy(fname, BE.ratings_file, sizeof(fname));
@@ -247,85 +269,134 @@ int main()
         exit(1);
     }
 
-    // Walk the events and count the quantities of items for each person.
-    i = 0;
-    while ((uint32_t) i < num_found)
+    // Batch output: accumulate formatted lines and flush in large chunks.
+    size_t out_cap = 1 << 20;
+    char *out_buf = (char *) malloc(out_cap);
+    if (out_buf == NULL)
     {
-        // Find out how many freq_t guys to allocate for this person.
-        // NOTE: This allocation will be larger that what's necessary in every case except when all eltids are unique for this person
-        personid = events[i].personid;
-        int walker = i;
-        int num_to_allocate = 0;
-        while (events[walker++].personid == personid)
-            num_to_allocate++;
+        syslog(LOG_ERR, "Ran out of RAM allocating output buffer. Exiting.");
+        exit(-1);
+    }
+    size_t out_pos = 0;
 
-        // Set up the frequency structure for this person.
-        freq_t *freqs;
-        freqs = (freq_t *) calloc(num_to_allocate, sizeof(freq_t));
+    // Append an unsigned 32-bit value in decimal to out_buf.
+    #define APPEND_U32(v) \
+        do { \
+            uint32_t _v = (uint32_t) (v); \
+            char _d[12]; \
+            int _n = 0; \
+            if (_v == 0) _d[_n++] = '0'; \
+            while (_v != 0) { _d[_n++] = (char) ('0' + (_v % 10)); _v /= 10; } \
+            while (_n != 0) out_buf[out_pos++] = _d[--_n]; \
+        } while (0)
 
-        // Populate freqs for this person. eltids are sorted.
+    // One reusable scratch buffer for per-person freqs, grown on demand.
+    freq_t *freqs = NULL;
+    size_t freqs_cap = 0;
+
+    // Walk the sorted keys and count the quantities of items for each person.
+    uint32_t i = 0;
+    while (i < num_found)
+    {
+        personid = (uint32_t) (events[i] >> 32);
+
+        // Populate freqs for this person in a single pass. eltids are sorted.
         int freq_ind = -1;
         uint32_t curr_elt = 0;
-        for (j = 0; j < num_to_allocate; j++)
+        uint32_t j = i;
+        while (j < num_found && ((uint32_t) (events[j] >> 32)) == personid)
         {
+            uint32_t elt = (uint32_t) events[j];
+
             // Do we have a new elt?
-            if (curr_elt != events[i + j].eltid)
+            if (curr_elt != elt)
             {
                 freq_ind++;
-                curr_elt = events[i + j].eltid;
+                curr_elt = elt;
 
-                // New elt, so set the eltid at the new freq location
-                freqs[freq_ind].eltid = events[i + j].eltid;
+                if ((size_t) freq_ind >= freqs_cap)
+                {
+                    size_t new_cap = freqs_cap ? freqs_cap * 2 : 1024;
+                    while ((size_t) freq_ind >= new_cap)
+                        new_cap *= 2;
+                    freq_t *tmp_freqs = (freq_t *) realloc(freqs, new_cap * sizeof(freq_t));
+                    if (tmp_freqs == NULL)
+                    {
+                        syslog(LOG_ERR, "Ran out of RAM growing freq scratch buffer. Exiting.");
+                        exit(-1);
+                    }
+                    freqs = tmp_freqs;
+                    freqs_cap = new_cap;
+                }
+
+                // New elt, so set the eltid at the new freq location and start its count at 1
+                freqs[freq_ind].eltid = elt;
+                freqs[freq_ind].freq = 1;
             }
-            // Bump the freq count
-            freqs[freq_ind].freq++;
-        } // end for loop across events for this person
+            else
+            {
+                // Bump the freq count
+                freqs[freq_ind].freq++;
+            }
+            j++;
+        } // end while across events for this person
 
-        i += j;
+        i = j;
         uint32_t max_event_count = 0;
 
         // 1b. Iterate over all distinct eltids evented by this person to get the max_event_count.
-        for (j = 0; j < freq_ind + 1; j++)
+        for (int k = 0; k < freq_ind + 1; k++)
         {
-            if (freqs[j].freq > max_event_count)
-                max_event_count = freqs[j].freq;
+            if (freqs[k].freq > max_event_count)
+                max_event_count = freqs[k].freq;
         }
 
         // 1b. Iterate over all distinct eltids evented by this person again.
-        for (j = 0; j < freq_ind + 1; j++)
+        for (int k = 0; k < freq_ind + 1; k++)
         {
-            event_count = freqs[j].freq;
+            event_count = freqs[k].freq;
 
             // 1.b.1 find the (event_count / max_event_count) for each plu
             event_ratio = (float) event_count / (float) max_event_count;
 
-            // 1.b.2 put that ratio into lookup table for the 32 ratings bands
-            for (int k = 0; k < 32; k++)
-            {
-                if (event_ratio < g_ratio_thresh[k])
-                {
-                    rating = k + 1;
-                    break;
-                }
-            }
+            // 1.b.2 map the ratio to its 32-band rating band (see RATING_BANDS above)
+            rating = (int) (event_ratio * RATING_BANDS) + 1;
+            if (rating > RATING_BANDS)
+                rating = RATING_BANDS; // ratio == 1.0 exactly
 
             // 1.b.3 We now have a rating for that person / element
 
             // 1.b.4 Persist the rating info.
             // Export to flat file: comma-delimited personid, productid, rating
-            char out_buffer[256];
-            sprintf(out_buffer, "%u,%u,%d\n", personid, freqs[j].eltid, rating);
-            fwrite(out_buffer, strlen(out_buffer), 1, fp);
+            // Max line is "4294967295,4294967295,32\n" = 25 bytes; 32 covers it with room to spare.
+            if (out_pos > out_cap - 32)
+            {
+                fwrite(out_buf, 1, out_pos, fp);
+                out_pos = 0;
+            }
+
+            APPEND_U32(personid);
+            out_buf[out_pos++] = ',';
+            APPEND_U32(freqs[k].eltid);
+            out_buf[out_pos++] = ',';
+            APPEND_U32(rating);
+            out_buf[out_pos++] = '\n';
 
         } // end for loop across distinct elements for this person
 
-        if (NULL != freqs)
-            free(freqs);
-
     } // end for loop across distinct people
+
+    if (out_pos > 0)
+        fwrite(out_buf, 1, out_pos, fp);
+
+    if (NULL != freqs)
+        free(freqs);
 
     if (NULL != events)
         free(events);
+
+    if (NULL != out_buf)
+        free(out_buf);
 
     if (fclose(fp) != 0)
     {
@@ -335,10 +406,9 @@ int main()
 
     // Record the end time:
     finish = current_time_millis();
-        
+
     syslog(LOG_INFO, "ratgen took %lld millis", finish - start);
     syslog(LOG_INFO, "***Done with ratgen!");
 
     return (0);
 } // end ratgen main()
-
