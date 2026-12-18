@@ -33,18 +33,24 @@
 static __thread prediction_t *g_workingset;  // The workingset is the working area where we build up the predictions.
 static __thread uint32_t *g_touched;         // Indices into g_workingset that tally() accumulated into this request.
 static __thread size_t g_touched_count;      // Number of valid entries in g_touched.
-static __thread prediction_t *g_tsort;       // Compacted copy of the touched entries, for the recs-path sort.
-static __thread size_t g_tsort_cap;          // Allocated capacity of g_tsort.
+static __thread prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
+static __thread size_t g_theap_cap;          // Allocated capacity of g_theap.
+static __thread bool g_bb_ds_sorted_checked; // Have we verified the bb_ds segment-sort invariant yet?
+static __thread bool g_bb_ds_sorted;         // Does the invariant hold? (gates the binary-search path)
 #else
 static prediction_t *g_workingset;  // The workingset is the working area where we build up the predictions.
 static uint32_t *g_touched;         // Indices into g_workingset that tally() accumulated into this request.
 static size_t g_touched_count;      // Number of valid entries in g_touched.
-static prediction_t *g_tsort;       // Compacted copy of the touched entries, for the recs-path sort.
-static size_t g_tsort_cap;          // Allocated capacity of g_tsort.
+static prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
+static size_t g_theap_cap;          // Allocated capacity of g_theap.
+static bool g_bb_ds_sorted_checked; // Have we verified the bb_ds segment-sort invariant yet?
+static bool g_bb_ds_sorted;         // Does the invariant hold? (gates the binary-search path)
 #endif
 
 
 static bool pcr_created = false;  // Have we populated the pre-calculated ratings yet?
+
+static const valence_t *seg_lower_bound(const valence_t *lo, const valence_t *hi, exp_elt_t target);
 
 static int pcrx[256][32];    // Pre-calculated rating of x = (y - b)/m
 static int pcry[256][32];    // Pre-calculated rating of y = mx + b
@@ -54,8 +60,8 @@ void create_workingset(size_t num_recs)
 {
     g_workingset = malloc(num_recs * sizeof(prediction_t));
     g_touched = malloc(num_recs * sizeof(uint32_t));
-    g_tsort = NULL;
-    g_tsort_cap = 0;
+    g_theap = NULL;
+    g_theap_cap = 0;
     g_touched_count = 0;
 
     // One-time full initialization. init_workingset() resets the entries the previous request's
@@ -113,6 +119,57 @@ static int predcmp(const void *p1, const void *p2)
     // 3. Complete tie
     return 0;
 } // end predcmp()
+
+// Same comparison, for qsort() over arrays of prediction_t* (the top-k heap).
+static int predcmp_pp(const void *p1, const void *p2)
+{
+    return predcmp(*(prediction_t *const *) p1, *(prediction_t *const *) p2);
+} // end predcmp_pp()
+
+//
+// Top-k heap helpers. The heap holds prediction_t* pointers into the workingset,
+// ordered so the root is the WORST held candidate under predcmp() (every parent
+// is worse-than-or-equal to its children; predcmp() < 0 means "better"). We only
+// ever need the num_recs best entries, so keeping a heap of size num_recs and
+// discarding everything else replaces the old full sort of the touched set:
+// O(touched) instead of O(touched log touched), with no compaction copy.
+//
+static void heap_sift_up(size_t i)
+{
+    prediction_t **const h = g_theap;
+    prediction_t *const v = h[i];
+    while (i > 0)
+    {
+        const size_t p = (i - 1) / 2;
+        // The root holds the WORST candidate, so a worse element must bubble up:
+        // swap while v is worse than its parent (predcmp() > 0 means "worse").
+        if (predcmp(v, h[p]) <= 0)   // v is not worse than its parent: invariant holds
+            break;
+        h[i] = h[p];
+        i = p;
+    }
+    h[i] = v;
+} // end heap_sift_up()
+
+static void heap_sift_down(size_t i, size_t n)
+{
+    prediction_t **const h = g_theap;
+    prediction_t *const v = h[i];
+    for (;;)
+    {
+        const size_t l = 2 * i + 1;
+        if (l >= n)
+            break;
+        const size_t r = l + 1;
+        // The worse of the two children (predcmp() > 0 means "worse").
+        const size_t c = (r < n && predcmp(h[r], h[l]) > 0) ? r : l;
+        if (predcmp(v, h[c]) >= 0)   // v is as bad as or worse than the child: invariant holds
+            break;
+        h[i] = h[c];
+        i = c;
+    }
+    h[i] = v;
+} // end heap_sift_down()
 
 
 // Pre-calculate all possible ratings so we don't have to do this when generating each individual rec. 256 possible
@@ -233,7 +290,8 @@ static void tally_point(const valence_t *bb,
                         rating_t ur[],
                         int eltid,
                         uint32_t *accum_out,
-                        int *count_out)
+                        int *count_out,
+                        bool ds_sorted)
 {
     uint32_t accum = 0;
     int count = 0;
@@ -253,16 +311,35 @@ static void tally_point(const valence_t *bb,
         {
             const valence_t *const start_ptr = &bb_ds[y_start.offset];
             const valence_t *const end_ptr = start_ptr + y_start.count;
-            for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+            if (ds_sorted)
             {
-                prediction_to_make = GET_ELT(bb_ptr->eltid);
-                if (prediction_to_make != target)
-                    continue;   // not our element: no lookup, no store
-                // We are solving for x, so we want x = (y - b) / m
-                rating = pcrx[bb_ptr->soindex][user_rating - 1];
-                accum += (uint32_t) rating;
-                count++;
-            } // end for loop
+                // The segment is sorted by eltid (x) ascending, so binary search
+                // for the target instead of scanning the whole segment:
+                // O(log count) instead of O(count) per rating. (x,y) pairs are
+                // unique, but scan forward anyway in case of duplicates.
+                const valence_t *hit = seg_lower_bound(start_ptr, end_ptr, target);
+                while (hit < end_ptr && GET_ELT(hit->eltid) == target)
+                {
+                    // We are solving for x, so we want x = (y - b) / m
+                    rating = pcrx[hit->soindex][user_rating - 1];
+                    accum += (uint32_t) rating;
+                    count++;
+                    hit++;
+                }
+            }
+            else
+            {
+                for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+                {
+                    prediction_to_make = GET_ELT(bb_ptr->eltid);
+                    if (prediction_to_make != target)
+                        continue;   // not our element: no lookup, no store
+                    // We are solving for x, so we want x = (y - b) / m
+                    rating = pcrx[bb_ptr->soindex][user_rating - 1];
+                    accum += (uint32_t) rating;
+                    count++;
+                } // end for loop
+            }
         } // end if y_start not 0
 
         // Section 2: valences (uR, y) — we are solving for y.
@@ -289,26 +366,54 @@ static void tally_point(const valence_t *bb,
 } // end tally_point()
 
 
-// Composite the prediction values.
-static void composite(uint64_t num_recs)
+// First position in [lo, hi) whose eltid is >= target. Assumes eltid is
+// non-decreasing across the range (the bb_ds segment-sort invariant).
+static const valence_t *seg_lower_bound(const valence_t *lo, const valence_t *hi, exp_elt_t target)
 {
-    (void) num_recs;  // Kept for signature stability; no longer used.
-
-    // Only entries tally() touched have rating_count >= 1 and need a prediction. Untouched
-    // entries mean "no prediction" and are never read by the recs path (which sorts only
-    // the touched set); the single-rec path is a point query (tally_point) that does not
-    // use the workingset at all, so we do not need to scan all num_recs entries here.
-    for (size_t t = 0; t < g_touched_count; t++)
+    while (lo < hi)
     {
-        prediction_t *ws = &g_workingset[g_touched[t]];
-        if (ws->rating_count < MIN_VALENCES_FOR_PREDICTIONS)
-        {
-            ws->rating = -10;
-            continue;
-        }
-        ws->rating = (int16_t) bmh_round(ws->rating_accum / (double) ws->rating_count);
+        const valence_t *const mid = lo + (size_t) ((hi - lo) / 2);
+        if (GET_ELT(mid->eltid) < target)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-} // end composite()
+    return lo;
+} // end seg_lower_bound()
+
+// bb_ds segments are sorted by eltid (x) ascending only when the beast was built
+// through the sorting load path (populate_ds() sorts bb_ds by (y, x)). Exports
+// from unsorted sources would silently break the binary-search path, so verify
+// the invariant once, lazily, on the first point query. One linear pass over
+// bb_ds (a second or two even at a billion valences), once per process/thread;
+// if it fails we keep the linear scan permanently.
+static void check_bb_ds_sorted(const valence_t *bb_ds, const bb_ind_t *bind_seg_ds)
+{
+    bool sorted = true;
+    for (uint64_t e = 1; e <= BE.num_elts && sorted; e++)
+    {
+        const bb_ind_t seg = bind_seg_ds[e];
+        if (seg.offset == UINT64_MAX || seg.count < 2)
+            continue;
+        const valence_t *p = &bb_ds[seg.offset];
+        const valence_t *const end = p + seg.count;
+        exp_elt_t prev = GET_ELT(p->eltid);
+        for (p++; p < end; p++)
+        {
+            const exp_elt_t cur = GET_ELT(p->eltid);
+            if (cur < prev)
+            {
+                sorted = false;
+                break;
+            }
+            prev = cur;
+        }
+    }
+    g_bb_ds_sorted = sorted;
+    g_bb_ds_sorted_checked = true;
+    syslog(LOG_INFO, "bb_ds segment-sort invariant %s; point queries will %s binary search.",
+           sorted ? "holds" : "FAILS", sorted ? "use" : "not use");
+} // end check_bb_ds_sorted()
 
 
 
@@ -360,52 +465,67 @@ bool predictions(rating_t ur[], int rat_length, prediction_t recs[], int num_rec
 
         tally(bb, bind_seg, bb_ds, bind_seg_ds, rat_length, ur);
 
-        // Now set rating = accum / count.
-        composite(BE.num_elts);
-
-        // Compact ONLY the entries tally() touched into a contiguous buffer and sort
-        // those. Untouched entries would sort to the bottom (rating -10/-1) and never
-        // reach the top num_recs, so excluding them yields identical recommendations
-        // while dropping the sort from O(num_elts log num_elts) to O(touched log touched).
-        if (g_tsort_cap < g_touched_count)
-        {
-            g_tsort = realloc(g_tsort, g_touched_count * sizeof(prediction_t));
-            g_tsort_cap = g_touched_count;
-        }
-        for (size_t t = 0; t < g_touched_count; t++)
-            g_tsort[t] = g_workingset[g_touched[t]];
-
-#if defined(__NetBSD__) || defined(__FreeBSD__)
-        // On NetBSD and FreeBSD, qsort is very slow in this situation. Mergesort is much faster.
-        mergesort(g_tsort, g_touched_count, sizeof(prediction_t), predcmp);
-#else
-        qsort(g_tsort, g_touched_count, sizeof(prediction_t), predcmp);
-#endif
-
-        // Walk the sorted touched set, taking the top num_recs that pass the popularity filter.
-        int ws_walker = 0;
-
-        i = 0;
-
         // clean up target_pop
         if (target_pop < LOWEST_POP_NUMBER || target_pop > HIGHEST_POP_NUMBER)
             target_pop = LOWEST_POP_NUMBER;
 
-        while (i < num_recs && (size_t) ws_walker < g_touched_count)
+        // Fused composite + top-k selection. Walk the entries tally() touched,
+        // compute each prediction on the fly, and keep the num_recs best that
+        // pass the popularity filter in a small heap of pointers into the
+        // workingset (root = worst held). This replaces composite() + the
+        // compaction copy + a full qsort of the touched set: O(touched) instead
+        // of O(touched log touched) — the sort used to dominate requests once
+        // the touched set grew past a few tens of thousands of entries — and it
+        // never copies the touched entries at all.
+        //
+        // The popularity filter is independent of the sort key, so "top num_recs
+        // of the fully sorted list that pass the filter" is exactly "top
+        // num_recs by (rating, rating_count) among filter-passers", which is
+        // what the heap keeps. predcmp() returns 0 for complete ties; the old
+        // qsort ordered such ties arbitrarily and so does this — the set of
+        // recommendations returned is identical.
+        const size_t k = (num_recs > 0) ? (size_t) num_recs : 0;
+        if (g_theap_cap < k)
         {
-            const exp_elt_t curr_elt = g_tsort[ws_walker].elementid;
-
-            // check to see if the rec to make is in target popularity bucket.
-            if (pop[curr_elt] <= target_pop)
+            g_theap = realloc(g_theap, k * sizeof(prediction_t *));
+            g_theap_cap = k;
+        }
+        size_t heap_n = 0;
+        for (size_t t = 0; t < g_touched_count; t++)
+        {
+            prediction_t *const ws = &g_workingset[g_touched[t]];
+            // Composite this entry (this is the old composite() pass, fused in):
+            // touched entries always have rating_count >= 1, but keep the guard
+            // for exact behavioral parity with the old code.
+            ws->rating = (ws->rating_count < MIN_VALENCES_FOR_PREDICTIONS)
+                       ? -10
+                       : (int16_t) bmh_round(ws->rating_accum / (double) ws->rating_count);
+            if (pop[ws->elementid] > target_pop)
+                continue;   // filtered out: never a candidate
+            if (heap_n < k)
             {
-                recs[i].elementid = curr_elt;
-                recs[i].rating = g_tsort[ws_walker].rating;
-                recs[i].rating_accum = g_tsort[ws_walker].rating_accum;
-                recs[i].rating_count = g_tsort[ws_walker].rating_count;
-                i++;
+                g_theap[heap_n++] = ws;
+                heap_sift_up(heap_n - 1);
             }
-            ws_walker++;
-        } // end while walking numRecs to check for targetPop
+            else if (predcmp(ws, g_theap[0]) < 0)   // ws is better than the worst held
+            {
+                g_theap[0] = ws;
+                heap_sift_down(0, heap_n);
+            }
+        } // end for loop across touched entries
+
+        // Order the held candidates best-first and copy them out.
+        qsort(g_theap, heap_n, sizeof(prediction_t *), predcmp_pp);
+
+        i = 0;
+        for (size_t t = 0; t < heap_n && i < num_recs; t++)
+        {
+            recs[i].elementid = g_theap[t]->elementid;
+            recs[i].rating = g_theap[t]->rating;
+            recs[i].rating_accum = g_theap[t]->rating_accum;
+            recs[i].rating_count = g_theap[t]->rating_count;
+            i++;
+        } // end for loop copying heap contents into recs
 
         // If fewer than num_recs valid recommendations exist, pad with "no prediction."
         while (i < num_recs)
@@ -424,9 +544,13 @@ bool predictions(rating_t ur[], int rat_length, prediction_t recs[], int num_rec
         // hits for eltid into locals — the workingset is never touched, so there
         // is no init/composite pass and no find_single scan. The math is
         // identical to the old pipeline.
+        if (!g_bb_ds_sorted_checked)
+            check_bb_ds_sorted(bb_ds, bind_seg_ds);
+
         uint32_t accum;
         int count;
-        tally_point(bb, bind_seg, bb_ds, bind_seg_ds, rat_length, ur, eltid, &accum, &count);
+        tally_point(bb, bind_seg, bb_ds, bind_seg_ds, rat_length, ur, eltid, &accum, &count,
+                    g_bb_ds_sorted);
 
         recs[0].elementid = (exp_elt_t) eltid;
         recs[0].rating_accum = accum;
