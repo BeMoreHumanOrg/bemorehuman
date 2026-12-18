@@ -1017,8 +1017,41 @@ static int pull_from_files(bool createDS)
 
 
 // This dumps the Beast and associated indexes (2 structures total) to the filesystem for quick loading later. Like a few seconds quick.
+// Compare two valences by their packed 24-bit eltid, ascending. Used to sort
+// the bb segments by eltid (y) at export time so the point-query path can
+// binary search them (tally_point section 2).
+static int valence_elt_cmp(const void *p1, const void *p2)
+{
+    const exp_elt_t a = GET_ELT(((const valence_t *) p1)->eltid);
+    const exp_elt_t b = GET_ELT(((const valence_t *) p2)->eltid);
+    return (a > b) - (a < b);
+} // end valence_elt_cmp()
+
+// Sort every bind_seg[x] segment of g_bb by eltid (y) ascending, in place.
+// Only the contents of each segment are permuted — segment offsets/counts and
+// the g_bb layout across segments are unchanged, so bind_seg stays valid.
+// One-time cost at cache-export time; makes the exported bb segments
+// binary-searchable. Caches exported before this existed simply fail the
+// runtime sortedness check in predictions.c and keep the linear scan.
+static void sort_bb_segments(void)
+{
+    uint64_t sorted_segs = 0;
+    for (uint64_t i = 0; i <= BE.num_elts; i++)
+    {
+        if (g_bind_seg[i].offset == UINT64_MAX || g_bind_seg[i].count < 2)
+            continue;
+        qsort(&g_bb[g_bind_seg[i].offset], g_bind_seg[i].count, sizeof(valence_t), valence_elt_cmp);
+        sorted_segs++;
+    } // end for loop across bind segments
+    syslog(LOG_INFO, "sort_bb_segments: sorted %" PRIu64 " bb segments by eltid.", sorted_segs);
+} // end sort_bb_segments()
+
 void export_beast()
 {
+    // Sort the bb segments by eltid so the exported cache supports binary
+    // search on the point-query path. See sort_bb_segments().
+    sort_bb_segments();
+
     // Now write the loaded bb to a file for quick-fast in a hurry loading later.
     char filename[strlen(BE.valence_cache_dir) + strlen(VALENCES_BB_SEG) + 2];
     strlcpy(filename, BE.valence_cache_dir, sizeof(filename));

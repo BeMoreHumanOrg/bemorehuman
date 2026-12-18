@@ -35,16 +35,18 @@ static __thread uint32_t *g_touched;         // Indices into g_workingset that t
 static __thread size_t g_touched_count;      // Number of valid entries in g_touched.
 static __thread prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
 static __thread size_t g_theap_cap;          // Allocated capacity of g_theap.
-static __thread bool g_bb_ds_sorted_checked; // Have we verified the bb_ds segment-sort invariant yet?
-static __thread bool g_bb_ds_sorted;         // Does the invariant hold? (gates the binary-search path)
+static __thread bool g_sorted_checks_done;   // Have we verified the segment-sort invariants yet?
+static __thread bool g_bb_sorted;            // Are bb segments eltid-sorted? (gates the section-2 binary search)
+static __thread bool g_bb_ds_sorted;         // Are bb_ds segments eltid-sorted? (gates the section-1 binary search)
 #else
 static prediction_t *g_workingset;  // The workingset is the working area where we build up the predictions.
 static uint32_t *g_touched;         // Indices into g_workingset that tally() accumulated into this request.
 static size_t g_touched_count;      // Number of valid entries in g_touched.
 static prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
 static size_t g_theap_cap;          // Allocated capacity of g_theap.
-static bool g_bb_ds_sorted_checked; // Have we verified the bb_ds segment-sort invariant yet?
-static bool g_bb_ds_sorted;         // Does the invariant hold? (gates the binary-search path)
+static bool g_sorted_checks_done;   // Have we verified the segment-sort invariants yet?
+static bool g_bb_sorted;            // Are bb segments eltid-sorted? (gates the section-2 binary search)
+static bool g_bb_ds_sorted;         // Are bb_ds segments eltid-sorted? (gates the section-1 binary search)
 #endif
 
 
@@ -291,7 +293,8 @@ static void tally_point(const valence_t *bb,
                         int eltid,
                         uint32_t *accum_out,
                         int *count_out,
-                        bool ds_sorted)
+                        bool ds_sorted,
+                        bool bb_sorted)
 {
     uint32_t accum = 0;
     int count = 0;
@@ -348,16 +351,36 @@ static void tally_point(const valence_t *bb,
         {
             const valence_t *const start_ptr = &bb[x_start.offset];
             const valence_t *const end_ptr = start_ptr + x_start.count;
-            for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+            if (bb_sorted)
             {
-                prediction_to_make = GET_ELT(bb_ptr->eltid);
-                if (prediction_to_make != target)
-                    continue;   // not our element: no lookup, no store
-                // We are solving for y, so we want y = mx + b. Scaling is correct.
-                rating = pcry[bb_ptr->soindex][user_rating - 1];
-                accum += (uint32_t) rating;
-                count++;
-            } // end for loop across x,y pairs for fixed x = userRated
+                // The segment is sorted by eltid (y) ascending (export_beast()
+                // sorts segments at export time), so binary search for the
+                // target instead of scanning the whole segment: O(log count)
+                // instead of O(count) per rating. (x,y) pairs are unique, but
+                // scan forward anyway in case of duplicates.
+                const valence_t *hit = seg_lower_bound(start_ptr, end_ptr, target);
+                while (hit < end_ptr && GET_ELT(hit->eltid) == target)
+                {
+                    // We are solving for y, so we want y = mx + b. Scaling is correct.
+                    rating = pcry[hit->soindex][user_rating - 1];
+                    accum += (uint32_t) rating;
+                    count++;
+                    hit++;
+                }
+            }
+            else
+            {
+                for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+                {
+                    prediction_to_make = GET_ELT(bb_ptr->eltid);
+                    if (prediction_to_make != target)
+                        continue;   // not our element: no lookup, no store
+                    // We are solving for y, so we want y = mx + b. Scaling is correct.
+                    rating = pcry[bb_ptr->soindex][user_rating - 1];
+                    accum += (uint32_t) rating;
+                    count++;
+                } // end for loop across x,y pairs for fixed x = userRated
+            }
         } // end if x_start not 0
     } // end for loop across user's ratings
 
@@ -381,39 +404,47 @@ static const valence_t *seg_lower_bound(const valence_t *lo, const valence_t *hi
     return lo;
 } // end seg_lower_bound()
 
-// bb_ds segments are sorted by eltid (x) ascending only when the beast was built
-// through the sorting load path (populate_ds() sorts bb_ds by (y, x)). Exports
-// from unsorted sources would silently break the binary-search path, so verify
-// the invariant once, lazily, on the first point query. One linear pass over
-// bb_ds (a second or two even at a billion valences), once per process/thread;
-// if it fails we keep the linear scan permanently.
-static void check_bb_ds_sorted(const valence_t *bb_ds, const bb_ind_t *bind_seg_ds)
+// True if every non-empty segment of arr (segmented by bind_seg) has
+// non-decreasing eltid across the segment.
+static bool segments_sorted_by_eltid(const valence_t *arr, const bb_ind_t *bind_seg)
 {
-    bool sorted = true;
-    for (uint64_t e = 1; e <= BE.num_elts && sorted; e++)
+    for (uint64_t e = 1; e <= BE.num_elts; e++)
     {
-        const bb_ind_t seg = bind_seg_ds[e];
+        const bb_ind_t seg = bind_seg[e];
         if (seg.offset == UINT64_MAX || seg.count < 2)
             continue;
-        const valence_t *p = &bb_ds[seg.offset];
+        const valence_t *p = &arr[seg.offset];
         const valence_t *const end = p + seg.count;
         exp_elt_t prev = GET_ELT(p->eltid);
         for (p++; p < end; p++)
         {
             const exp_elt_t cur = GET_ELT(p->eltid);
             if (cur < prev)
-            {
-                sorted = false;
-                break;
-            }
+                return false;
             prev = cur;
         }
     }
-    g_bb_ds_sorted = sorted;
-    g_bb_ds_sorted_checked = true;
-    syslog(LOG_INFO, "bb_ds segment-sort invariant %s; point queries will %s binary search.",
-           sorted ? "holds" : "FAILS", sorted ? "use" : "not use");
-} // end check_bb_ds_sorted()
+    return true;
+} // end segments_sorted_by_eltid()
+
+// bb_ds segments are eltid-sorted only when the beast was built through the
+// sorting load path (populate_ds() sorts bb_ds by (y, x)); bb segments are
+// eltid-sorted only in caches exported since export_beast() grew the
+// sort_bb_segments() step. Caches from unsorted sources would silently break
+// the binary-search paths, so verify both invariants once, lazily, on the
+// first point query — one linear pass over each array (a second or two even
+// at a billion valences), once per process/thread. An invariant that fails
+// falls back to the linear scan permanently.
+static void check_point_query_invariants(const valence_t *bb, const bb_ind_t *bind_seg,
+                                         const valence_t *bb_ds, const bb_ind_t *bind_seg_ds)
+{
+    g_bb_sorted = segments_sorted_by_eltid(bb, bind_seg);
+    g_bb_ds_sorted = segments_sorted_by_eltid(bb_ds, bind_seg_ds);
+    g_sorted_checks_done = true;
+    syslog(LOG_INFO, "bb segment-sort invariant %s, bb_ds segment-sort invariant %s; point queries %s binary search where it holds.",
+           g_bb_sorted ? "holds" : "FAILS", g_bb_ds_sorted ? "holds" : "FAILS",
+           (g_bb_sorted || g_bb_ds_sorted) ? "will use" : "will not use");
+} // end check_point_query_invariants()
 
 
 
@@ -544,13 +575,13 @@ bool predictions(rating_t ur[], int rat_length, prediction_t recs[], int num_rec
         // hits for eltid into locals — the workingset is never touched, so there
         // is no init/composite pass and no find_single scan. The math is
         // identical to the old pipeline.
-        if (!g_bb_ds_sorted_checked)
-            check_bb_ds_sorted(bb_ds, bind_seg_ds);
+        if (!g_sorted_checks_done)
+            check_point_query_invariants(bb, bind_seg, bb_ds, bind_seg_ds);
 
         uint32_t accum;
         int count;
         tally_point(bb, bind_seg, bb_ds, bind_seg_ds, rat_length, ur, eltid, &accum, &count,
-                    g_bb_ds_sorted);
+                    g_bb_ds_sorted, g_bb_sorted);
 
         recs[0].elementid = (exp_elt_t) eltid;
         recs[0].rating_accum = accum;
