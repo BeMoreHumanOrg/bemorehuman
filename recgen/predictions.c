@@ -25,28 +25,48 @@
 
 #include "recgen.h"
 
+
 //
 // This file contains helper functions that relate to predictions.
 //
 
+// The workingset accumulator is a compact 8-byte {accum, count} per element:
+// elementid is implied by the array index (elementid = idx + 1) and rating is
+// computed at composite time. That's half the footprint of a 16-byte
+// prediction_t on the hot scatter target.
+
+typedef struct
+{
+    uint32_t accum;
+    uint32_t count;
+} compact_acc_t;
+
+// Value-node top-k heap entry for the recs path (see nodecmp_v()).
+typedef struct
+{
+    uint32_t idx;      // workingset index; elementid = idx + 1
+    int32_t rating;
+    int32_t count;
+} recs_node_t;
+
 #ifdef USE_FCGI
-static __thread prediction_t *g_workingset;  // The workingset is the working area where we build up the predictions.
-static __thread uint32_t *g_touched;         // Indices into g_workingset that tally() accumulated into this request.
+static __thread compact_acc_t *g_cws;        // The workingset: {accum, count} per element.
+static __thread uint32_t *g_touched;         // Indices into g_cws that tally() accumulated into this request.
 static __thread size_t g_touched_count;      // Number of valid entries in g_touched.
-static __thread prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
-static __thread size_t g_theap_cap;          // Allocated capacity of g_theap.
+static __thread recs_node_t *g_rnodes;       // Value-node top-k heap for the recs path.
+static __thread size_t g_rnodes_cap;         // Allocated capacity of g_rnodes.
 static __thread bool g_sorted_checks_done;   // Have we verified the segment-sort invariants yet?
 static __thread bool g_bb_sorted;            // Are bb segments eltid-sorted? (gates the section-2 binary search)
 static __thread bool g_bb_ds_sorted;         // Are bb_ds segments eltid-sorted? (gates the section-1 binary search)
 #else
-static prediction_t *g_workingset;  // The workingset is the working area where we build up the predictions.
-static uint32_t *g_touched;         // Indices into g_workingset that tally() accumulated into this request.
-static size_t g_touched_count;      // Number of valid entries in g_touched.
-static prediction_t **g_theap;      // Top-k heap of pointers into g_workingset for the recs path.
-static size_t g_theap_cap;          // Allocated capacity of g_theap.
-static bool g_sorted_checks_done;   // Have we verified the segment-sort invariants yet?
-static bool g_bb_sorted;            // Are bb segments eltid-sorted? (gates the section-2 binary search)
-static bool g_bb_ds_sorted;         // Are bb_ds segments eltid-sorted? (gates the section-1 binary search)
+static compact_acc_t *g_cws;                 // The workingset: {accum, count} per element.
+static uint32_t *g_touched;                  // Indices into g_cws that tally() accumulated into this request.
+static size_t g_touched_count;               // Number of valid entries in g_touched.
+static recs_node_t *g_rnodes;                // Value-node top-k heap for the recs path.
+static size_t g_rnodes_cap;                  // Allocated capacity of g_rnodes.
+static bool g_sorted_checks_done;            // Have we verified the segment-sort invariants yet?
+static bool g_bb_sorted;                     // Are bb segments eltid-sorted? (gates the section-2 binary search)
+static bool g_bb_ds_sorted;                  // Are bb_ds segments eltid-sorted? (gates the section-1 binary search)
 #endif
 
 
@@ -60,21 +80,19 @@ static int pcry[256][32];    // Pre-calculated rating of y = mx + b
 
 void create_workingset(size_t num_recs)
 {
-    g_workingset = malloc(num_recs * sizeof(prediction_t));
+    g_cws = malloc(num_recs * sizeof(compact_acc_t));
+    g_rnodes = NULL;
+    g_rnodes_cap = 0;
     g_touched = malloc(num_recs * sizeof(uint32_t));
-    g_theap = NULL;
-    g_theap_cap = 0;
     g_touched_count = 0;
 
     // One-time full initialization. init_workingset() resets the entries the previous request's
-    // tally() actually touched. The elementid[i] == i + 1 invariant is set here once
-    // and is never mutated again.
+    // tally() actually touched. The elementid == idx + 1 invariant is implied by the array
+    // index and is never mutated again.
     for (size_t i = 0; i < num_recs; i++)
     {
-        g_workingset[i].rating_count = 0;
-        g_workingset[i].elementid =  (exp_elt_t) i + 1;
-        g_workingset[i].rating_accum = 0;
-        g_workingset[i].rating = -1;
+        g_cws[i].accum = 0;
+        g_cws[i].count = 0;
     }
     // NOTE: We don't free this ever because it sticks around forever.
 }
@@ -82,96 +100,76 @@ void create_workingset(size_t num_recs)
 static void init_workingset(void)
 {
     // Reset only the entries the previous request's tally() touched, then clear the
-    // touched list. Untouched entries are already empty (rating_count 0, rating_accum 0,
-    // rating -1) from create_workingset()'s one-time init and are never modified.
+    // touched list. Untouched entries are already empty from create_workingset()'s
+    // one-time init and are never modified.
     for (size_t t = 0; t < g_touched_count; t++)
     {
-        prediction_t *ws = &g_workingset[g_touched[t]];
-        ws->rating_count = 0;
-        ws->rating_accum = 0;
-        ws->rating = -1;
+        compact_acc_t *ca = &g_cws[g_touched[t]];
+        ca->count = 0;
+        ca->accum = 0;
     }
     g_touched_count = 0;
 } // end ini_workingset()
 
 
 //
-// Compare any two predictions, for use as a callback function by qsort()
+// Value-node top-k heap for the recs path. Nodes carry everything the ordering
+// needs plus the workingset index (elementid = idx + 1), so the workingset
+// itself is only read, never written, on this path.
 //
-// Returns -1 if the first rating (recommendation value) is more than the second
-//          0 if the ratings are equal
-//          1 if the first rating is less than the second rating
-// NOTE: this behavior is flipped (normally sort is ascending) so we get the highest
-// rating values at beginning of sorted structure
+// Ordering: rating descending, then count descending, 0 on complete ties (tie
+// order is arbitrary by design — see SUMMARY.md).
 //
-static int predcmp(const void *p1, const void *p2)
+static int nodecmp_v(const recs_node_t a, const recs_node_t b)
 {
-    const prediction_t *x = (const prediction_t *)p1;
-    const prediction_t *y = (const prediction_t *)p2;
-
-    // 1. Primary sort: rating (descending)
-    if (x->rating > y->rating) return -1;
-    if (x->rating < y->rating) return 1;
-
-    // 2. Tie-breaker: rating_count (descending). Favor predictions with higher
-    //    ratingCounts b/c they're a bit stronger.
-    if (x->rating_count > y->rating_count) return -1;
-    if (x->rating_count < y->rating_count) return 1;
-
-    // 3. Complete tie
+    if (a.rating > b.rating) return -1;
+    if (a.rating < b.rating) return 1;
+    if (a.count > b.count) return -1;
+    if (a.count < b.count) return 1;
     return 0;
-} // end predcmp()
+} // end nodecmp_v()
 
-// Same comparison, for qsort() over arrays of prediction_t* (the top-k heap).
-static int predcmp_pp(const void *p1, const void *p2)
+static int nodecmp(const void *p1, const void *p2)
 {
-    return predcmp(*(prediction_t *const *) p1, *(prediction_t *const *) p2);
-} // end predcmp_pp()
+    return nodecmp_v(*(const recs_node_t *) p1, *(const recs_node_t *) p2);
+} // end nodecmp()
 
-//
-// Top-k heap helpers. The heap holds prediction_t* pointers into the workingset,
-// ordered so the root is the WORST held candidate under predcmp() (every parent
-// is worse-than-or-equal to its children; predcmp() < 0 means "better"). We only
-// ever need the num_recs best entries, so keeping a heap of size num_recs and
-// discarding everything else replaces the old full sort of the touched set:
-// O(touched) instead of O(touched log touched), with no compaction copy.
-//
-static void heap_sift_up(size_t i)
+// Min-heap over g_rnodes where the root is the WORST held node (every parent
+// is worse-than-or-equal to its children; nodecmp_v() < 0 means "better").
+static void rnode_sift_up(size_t i)
 {
-    prediction_t **const h = g_theap;
-    prediction_t *const v = h[i];
+    recs_node_t *const h = g_rnodes;
+    const recs_node_t v = h[i];
     while (i > 0)
     {
         const size_t p = (i - 1) / 2;
-        // The root holds the WORST candidate, so a worse element must bubble up:
-        // swap while v is worse than its parent (predcmp() > 0 means "worse").
-        if (predcmp(v, h[p]) <= 0)   // v is not worse than its parent: invariant holds
+        if (nodecmp_v(v, h[p]) <= 0)   // v is not worse than its parent: invariant holds
             break;
         h[i] = h[p];
         i = p;
     }
     h[i] = v;
-} // end heap_sift_up()
+} // end rnode_sift_up()
 
-static void heap_sift_down(size_t i, size_t n)
+static void rnode_sift_down(size_t i, size_t n)
 {
-    prediction_t **const h = g_theap;
-    prediction_t *const v = h[i];
+    recs_node_t *const h = g_rnodes;
+    const recs_node_t v = h[i];
     for (;;)
     {
         const size_t l = 2 * i + 1;
         if (l >= n)
             break;
         const size_t r = l + 1;
-        // The worse of the two children (predcmp() > 0 means "worse").
-        const size_t c = (r < n && predcmp(h[r], h[l]) > 0) ? r : l;
-        if (predcmp(v, h[c]) >= 0)   // v is as bad as or worse than the child: invariant holds
+        // The worse of the two children (nodecmp_v() > 0 means "worse").
+        const size_t c = (r < n && nodecmp_v(h[r], h[l]) > 0) ? r : l;
+        if (nodecmp_v(v, h[c]) >= 0)   // v is as bad as or worse than the child: invariant holds
             break;
         h[i] = h[c];
         i = c;
     }
     h[i] = v;
-} // end heap_sift_down()
+} // end rnode_sift_down()
 
 
 // Pre-calculate all possible ratings so we don't have to do this when generating each individual rec. 256 possible
@@ -205,6 +203,62 @@ static void create_pcrs(const int8_t *tiny_slopes,
     pcr_created = true;
 } // end create_pcrs()
 
+// Walk one user rating's valence segments and accumulate into the given
+// workingset/touched list. Extracted from the old monolithic tally() so the
+// accumulation logic lives in exactly one place.
+static void tally_one_prediction(const valence_t *bb,
+                                     const bb_ind_t *bind_seg,
+                                     const valence_t *bb_ds,
+                                     const bb_ind_t *bind_seg_ds,
+                                     const rating_t *ur,
+                                     const int i,
+                                     compact_acc_t *const ws,
+                                     uint32_t *const touched,
+                                     size_t *const touched_count)
+{
+    int rating;
+    const valence_t *bb_ptr;
+    exp_elt_t prediction_to_make;
+    const uint32_t user_rated = ur[i].elementid;
+    const uint8_t user_rating = ur[i].rating;
+
+    // Section 1: valences (x, uR) — solving for x.
+    const bb_ind_t  y_start = bind_seg_ds[user_rated];
+    if (y_start.offset != UINT64_MAX)
+    {
+        const valence_t *const start_ptr = &bb_ds[y_start.offset];
+        const valence_t *const end_ptr = start_ptr + y_start.count;
+        for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+        {
+            prediction_to_make = GET_ELT(bb_ptr->eltid);
+            rating = pcrx[bb_ptr->soindex][user_rating - 1];
+            compact_acc_t *const wse = &ws[prediction_to_make - 1];
+            if (wse->count == 0)   // first time this element is touched this request
+                touched[(*touched_count)++] = (uint32_t) (prediction_to_make - 1);
+            wse->accum += (uint32_t) rating;
+            wse->count++;
+        } // end for loop
+    } // end if y_start not 0
+
+    // Section 2: valences (uR, y) — solving for y.
+    const bb_ind_t  x_start = bind_seg[user_rated];
+    if (x_start.offset != UINT64_MAX)
+    {
+        const valence_t *const start_ptr = &bb[x_start.offset];
+        const valence_t *const end_ptr = start_ptr + x_start.count;
+        for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
+        {
+            prediction_to_make = GET_ELT(bb_ptr->eltid);
+            rating = pcry[bb_ptr->soindex][user_rating - 1];
+            compact_acc_t *const wse = &ws[prediction_to_make - 1];
+            if (wse->count == 0)   // first time this element is touched this request
+                touched[(*touched_count)++] = (uint32_t) (prediction_to_make - 1);
+            wse->accum += (uint32_t) rating;
+            wse->count++;
+        } // end for loop across x,y pairs for fixed x = userRated
+    } // end if x_start not 0
+} // end tally_one_prediction()
+
 // Tally gets called once for each live user and calculates possible recommendation values for the other elements
 static void tally(const valence_t *bb,
                   const bb_ind_t *bind_seg,
@@ -213,67 +267,11 @@ static void tally(const valence_t *bb,
                   int rat_length,
                   rating_t ur[])
 {
-    for (int i=0; i < rat_length; i++)
-    {
-        int rating;
-        const valence_t *bb_ptr;
-        exp_elt_t prediction_to_make;
-        const uint32_t user_rated = ur[i].elementid;
-        const uint8_t user_rating = ur[i].rating;
-
-        // There are two similar but different sections of code below. They are separate for increased clarity. Merging would save a little
-        // redundancy but add complexity in human understanding. Because this piece is the core of the recommender, let's err
-        // on the side of human understanding.
-
-        // First we need to find the (x,uR) valences where x goes from 1 to (uR - 1).
-        // Iterate over, e.g., (1..232,233) given 233 as userRated passed in to Tally()
-
-        const bb_ind_t  y_start = bind_seg_ds[user_rated];
-
-        // Do we have valences with a user_rated in the y position?
-        if (y_start.offset != UINT64_MAX)
-        {
-            const valence_t *const start_ptr = &bb_ds[y_start.offset];
-            const valence_t *const end_ptr = start_ptr + y_start.count;
-            for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
-            {
-                // Get the prediction_to_make value from the val_key.
-                prediction_to_make = GET_ELT(bb_ptr->eltid);
-
-                // We are solving for x, so we want x = (y - b) / m
-                rating = pcrx[bb_ptr->soindex][user_rating - 1];
-                prediction_t *ws = &g_workingset[prediction_to_make - 1];
-                if (ws->rating_count == 0)   // first time this element is touched this request
-                    g_touched[g_touched_count++] = (uint32_t) (prediction_to_make - 1);
-                ws->rating_accum += rating;
-                ws->rating_count++;
-            } // end for loop
-        } // end if y_start not 0
-
-        // Here we need to do the (uR, y) valences where y goes from uR+1 to NUM_ELTS.
-        // Get the starting point of the fixed x value in the Beast.
-        const bb_ind_t  x_start = bind_seg[user_rated];
-
-        // Do we have valences with a user_rated in the x position?
-        if (x_start.offset != UINT64_MAX)
-        {
-            const valence_t *const start_ptr = &bb[x_start.offset];
-            const valence_t *const end_ptr = start_ptr + x_start.count;
-            for (bb_ptr = start_ptr; bb_ptr < end_ptr; bb_ptr++)
-            {
-                // Get the prediction_to_make value from the val_key.
-                prediction_to_make = GET_ELT(bb_ptr->eltid);
-
-                // We are solving for y, so we want y = mx + b. Scaling is correct.
-                rating = pcry[bb_ptr->soindex][user_rating - 1];
-                prediction_t *ws = &g_workingset[prediction_to_make - 1];
-                if (ws->rating_count == 0)   // first time this element is touched this request
-                    g_touched[g_touched_count++] = (uint32_t) (prediction_to_make - 1);
-                ws->rating_accum += rating;
-                ws->rating_count++;
-            } // end for loop across x,y pairs for fixed x = userRated
-        } // end if x_start not 0
-    } // end for loop across user's ratings
+    size_t tc = 0;
+    for (int i = 0; i < rat_length; i++)
+        tally_one_prediction(bb, bind_seg, bb_ds, bind_seg_ds, ur, i,
+                         g_cws, g_touched, &tc);
+    g_touched_count = tc;
 } // end Tally()
 
 
@@ -502,59 +500,65 @@ bool predictions(rating_t ur[], int rat_length, prediction_t recs[], int num_rec
 
         // Fused composite + top-k selection. Walk the entries tally() touched,
         // compute each prediction on the fly, and keep the num_recs best that
-        // pass the popularity filter in a small heap of pointers into the
-        // workingset (root = worst held). This replaces composite() + the
-        // compaction copy + a full qsort of the touched set: O(touched) instead
-        // of O(touched log touched) — the sort used to dominate requests once
-        // the touched set grew past a few tens of thousands of entries — and it
-        // never copies the touched entries at all.
+        // pass the popularity filter in a small value-node heap (root = worst
+        // held). This replaces composite() + the compaction copy + a full
+        // qsort of the touched set: O(touched) instead of O(touched log
+        // touched) — the sort used to dominate requests once the touched set
+        // grew past a few tens of thousands of entries.
         //
         // The popularity filter is independent of the sort key, so "top num_recs
         // of the fully sorted list that pass the filter" is exactly "top
         // num_recs by (rating, rating_count) among filter-passers", which is
-        // what the heap keeps. predcmp() returns 0 for complete ties; the old
+        // what the heap keeps. nodecmp_v() returns 0 for complete ties; the old
         // qsort ordered such ties arbitrarily and so does this — the set of
         // recommendations returned is identical.
         const size_t k = (num_recs > 0) ? (size_t) num_recs : 0;
-        if (g_theap_cap < k)
+        // The heap holds value nodes {idx, rating, count}; elementid = idx + 1,
+        // so the workingset itself is only read, never written, on this path.
+        if (g_rnodes_cap < k)
         {
-            g_theap = realloc(g_theap, k * sizeof(prediction_t *));
-            g_theap_cap = k;
+            g_rnodes = realloc(g_rnodes, k * sizeof(recs_node_t));
+            g_rnodes_cap = k;
         }
         size_t heap_n = 0;
         for (size_t t = 0; t < g_touched_count; t++)
         {
-            prediction_t *const ws = &g_workingset[g_touched[t]];
+            const uint32_t idx = g_touched[t];
+            compact_acc_t *const ca = &g_cws[idx];
             // Composite this entry (this is the old composite() pass, fused in):
-            // touched entries always have rating_count >= 1, but keep the guard
-            // for exact behavioral parity with the old code.
-            ws->rating = (ws->rating_count < MIN_VALENCES_FOR_PREDICTIONS)
+            // touched entries always have count >= 1, but keep the guard for
+            // exact behavioral parity with the old code.
+            const int32_t rating = (ca->count < MIN_VALENCES_FOR_PREDICTIONS)
                        ? -10
-                       : (int16_t) bmh_round(ws->rating_accum / (double) ws->rating_count);
-            if (pop[ws->elementid] > target_pop)
+                       : (int32_t) (int16_t) bmh_round(ca->accum / (double) ca->count);
+            if (pop[idx + 1] > target_pop)
                 continue;   // filtered out: never a candidate
+            recs_node_t node;
+            node.idx = idx;
+            node.rating = rating;
+            node.count = ca->count;
             if (heap_n < k)
             {
-                g_theap[heap_n++] = ws;
-                heap_sift_up(heap_n - 1);
+                g_rnodes[heap_n++] = node;
+                rnode_sift_up(heap_n - 1);
             }
-            else if (predcmp(ws, g_theap[0]) < 0)   // ws is better than the worst held
+            else if (nodecmp_v(node, g_rnodes[0]) < 0)   // node is better than the worst held
             {
-                g_theap[0] = ws;
-                heap_sift_down(0, heap_n);
+                g_rnodes[0] = node;
+                rnode_sift_down(0, heap_n);
             }
         } // end for loop across touched entries
 
         // Order the held candidates best-first and copy them out.
-        qsort(g_theap, heap_n, sizeof(prediction_t *), predcmp_pp);
+        qsort(g_rnodes, heap_n, sizeof(recs_node_t), nodecmp);
 
         i = 0;
         for (size_t t = 0; t < heap_n && i < num_recs; t++)
         {
-            recs[i].elementid = g_theap[t]->elementid;
-            recs[i].rating = g_theap[t]->rating;
-            recs[i].rating_accum = g_theap[t]->rating_accum;
-            recs[i].rating_count = g_theap[t]->rating_count;
+            recs[i].elementid = g_rnodes[t].idx + 1;
+            recs[i].rating = g_rnodes[t].rating;
+            recs[i].rating_accum = g_cws[g_rnodes[t].idx].accum;
+            recs[i].rating_count = g_rnodes[t].count;
             i++;
         } // end for loop copying heap contents into recs
 
