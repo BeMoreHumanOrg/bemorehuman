@@ -38,6 +38,9 @@
 # In all cases, you'll need to specify "-s <scale>" on the command line to
 # indicate the scale. For example, "-s 10" means you have ratings in the
 # range 1-10 and you'll receive recommendations in the same scale.
+# NOTE: internally, ratings are normalized to a 32-bucket scale for processing
+# (valgen -r converts your ratings in; valences.out is in 32-bucket space; and
+# recgen -b converts recommendations back out to your scale).
 #
 # If you want to run the test-accuracy script, specify "-t <test_people>"
 # where <test_people> is the number of randomized people you want to test
@@ -49,7 +52,7 @@ show_help() {
     echo "Usage: ${0} [-r] -s scale [-t num_people]"
     echo ""
     echo "    -r                   # (optional) use this to generate ratings given events"
-    echo "    -s <scale>           # specify rating/recommendation scale (possible values 2-32)"
+    echo "    -s <scale>           # input/output rating scale (possible values 2-32); ratings & recs are converted to/from the internal 32-bucket scale"
     echo "    -t <test_people>     # (optional) run tests with test_people random people"
     exit 0
 }

@@ -462,6 +462,26 @@ void big_rat_pull_from_flat_file(void)
         exit(-1);
     }
 
+    // Allocate br_index_end: for each user, the index one past that user's
+    // last row in g_big_rat. valgen-local (not exported like br_index); lets
+    // build_pairs() bound its search for a user's ratings instead of running
+    // on to br_limit. calloc so users with no ratings get a harmless 0.
+    br_index_end = calloc((BE.num_people + 1), sizeof(uint32_t));
+    if (br_index_end == NULL)
+    {
+        syslog(LOG_CRIT, "Out of RAM. Can't allocate br_index_end. Exiting.");
+        exit(-1);
+    }
+
+    // Allocate user_seglen: how many rows each user occupies in g_big_rat.
+    // valgen-local; main() uses it to weight elements for thread partitioning.
+    user_seglen = calloc((BE.num_people + 1), sizeof(uint32_t));
+    if (user_seglen == NULL)
+    {
+        syslog(LOG_CRIT, "Out of RAM. Can't allocate user_seglen. Exiting.");
+        exit(-1);
+    }
+
     // Need to speed-optimize the br_index, so make it an array. We just sorted g_big_rat by personid so we can walk it.
     // It can be an array of uint32_t. The position in the array is the walker_user. Just watch the one-off index.
     while (i < BE.num_ratings)
@@ -471,10 +491,20 @@ void big_rat_pull_from_flat_file(void)
         if (walker_user != (uint32_t) curr_user)
         {
             (br_index)[walker_user] = (uint32_t) i;
+            // The previous user's segment ends where this one begins.
+            br_index_end[curr_user] = (uint32_t) i;
+            // ...and record its length. The curr_user > 0 guard skips the
+            // synthetic initial value (user ids start at 1 in practice).
+            if (curr_user > 0)
+                user_seglen[curr_user] = (uint32_t) i - (br_index)[curr_user];
             curr_user = (int) walker_user;
         }
         i++;
     }
+    // The last user's segment ends at the end of the array.
+    br_index_end[curr_user] = (uint32_t) BE.num_ratings;
+    if (curr_user > 0)
+        user_seglen[curr_user] = (uint32_t) BE.num_ratings - (br_index)[curr_user];
 
     // Now shape up the g_pop.
 

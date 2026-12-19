@@ -1251,7 +1251,11 @@ int main(int argc, char **argv)
                 gen_valence_cache_ds_only();
                 syslog(LOG_INFO, "*** End recgen valence cache DS generation");
                 exit(EXIT_SUCCESS);
-            case 'b': // for "recommendation-buckets"
+            case 'b': // -b N: recommendations are returned on a 1..N scale.
+                      // Predictions are computed internally on the 32-bucket
+                      // scale (the scale valences are stored in, via valgen's
+                      // -r normalization) and converted back to 1..N on output
+                      // via conv_to_output_scale.
                 if (strtol(optarg, NULL, 10) < 2 || strtol(optarg, NULL, 10) > 32)
                 {
                     printf("Error: the argument for -b should be > 1 and < 33 instead of %s. Exiting. ***\n", optarg);
@@ -1263,15 +1267,15 @@ int main(int argc, char **argv)
                 break;
             default:
                 printf("Don't understand. Check args. Need one of c, d, or b. \n");
-                fprintf(stderr, "Usage: %s [-c] [-d] [-b buckets]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-c] [-d] [-b outputscale]\n", argv[0]);
                 exit(EXIT_FAILURE);
         } // end switch
     } // end while
 
     conv_to_output_scale = 32.0 / (double) g_output_scale;
 
-    printf("*** Starting the live recommender with recs using a %d-bucket scale ***\n", g_output_scale);
-    syslog(LOG_INFO, "*** Start recgen live recommender with recs using a %d-bucket scale ***", g_output_scale);
+    printf("*** Starting the live recommender: recs computed on the internal 32-bucket scale, returned on a %d-bucket scale ***\n", g_output_scale);
+    syslog(LOG_INFO, "*** Start recgen live recommender: recs computed on the internal 32-bucket scale, returned on a %d-bucket scale ***", g_output_scale);
 
     // Populate the beast, g_pop, and ratings structures.
     initialize_structures();

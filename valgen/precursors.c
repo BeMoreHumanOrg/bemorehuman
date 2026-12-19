@@ -50,18 +50,40 @@ static double g_BeastConf[MAX_RATN_FOR_VALGEN + 1] =
 
 pair_t *g_pairs[NTHREADS];
 uint8_t *g_num_rat[NTHREADS];             // co-rater counts, one byte per element per thread
-uint64_t g_ncv_count[NTHREADS] = {0};     // confident valences emitted, per thread
+uint32_t *g_touched[NTHREADS];            // y's build_pairs() touched for the current x
+uint32_t g_touched_count[NTHREADS] = {0}; // number of valid entries in g_touched[]
+uint32_t *g_emit[NTHREADS];               // touched y's whose count passed RATINGS_THRESH
+uint32_t g_emit_count[NTHREADS] = {0};    // number of valid entries in g_emit[]
+uint32_t *g_emit_tmp[NTHREADS];           // scratch buffer for the emit-list radix sort
+__attribute__((aligned(64))) ncv_counter_t g_ncv_count[NTHREADS]; // confident valences emitted, per thread
 
-static int g_brds_walker[NTHREADS] = {0};
-static FILE *g_vfiles[NTHREADS] = {0};    // per-thread valence output; opened lazily, closed at thread end
+// Each thread's brds walker gets its own cache line: threads bump their own
+// walker on every brds row, and back-to-back ints would ping-pong one line
+// between cores (false sharing). 4 + 15*4 = 64 bytes.
+typedef struct {
+    uint32_t walker;
+    uint32_t pad[15];
+} brds_walker_t;
+__attribute__((aligned(64))) static brds_walker_t g_brds_walker[NTHREADS];
+__attribute__((aligned(64))) static FILE *g_vfiles[NTHREADS] = {0}; // per-thread valence output; opened lazily, closed at thread end
 
 void buildValsInit(uint32_t thread)
 {
-    // Only the count array needs zeroing: rat1/rat2 bytes beyond num_rat are never
-    // read, so this clears ~num_elts bytes instead of the old whole-struct memset
-    // of ~97*num_elts bytes. The array is compact enough to stay cache-resident,
-    // which also makes buildValences()'s walk cheap.
-    memset(g_num_rat[thread], 0, BE.num_elts + 1);
+    // Clear only the entries build_pairs() touched for the previous x, instead
+    // of memset-ing the whole g_num_rat array. The old full-array memset was
+    // O(num_elts) per x — O(num_elts^2) over a full run — and most of it
+    // cleared entries that were never written. (Same touched-list pattern
+    // recgen uses in init_workingset().) The first call has an empty touched
+    // list, and g_num_rat starts calloc-ed, so nothing needs clearing.
+    uint8_t *const num_rat = g_num_rat[thread];
+    const uint32_t *const touched = g_touched[thread];
+    const uint32_t count = g_touched_count[thread];
+
+    for (uint32_t t = 0; t < count; t++)
+        num_rat[touched[t]] = 0;
+
+    g_touched_count[thread] = 0;
+    g_emit_count[thread] = 0;
 } // end buildValsInit()
 
 
@@ -75,33 +97,70 @@ void buildValsInit(uint32_t thread)
 void build_pairs(uint32_t thread, uint32_t x)
 {
     uint32_t el1, el2;
-    uint32_t br_limit = BE.num_ratings - 1;
-    
-    // Catch-up if needed.
-    while (brds[g_brds_walker[thread]].eltid < x)
-           g_brds_walker[thread]++;
+
+    // Catch-up if needed. Bounded by num_ratings so a trailing x with no
+    // matching brds rows can't run the walker off the end of the array.
+    while (g_brds_walker[thread].walker < BE.num_ratings &&
+           brds[g_brds_walker[thread].walker].eltid < x)
+           g_brds_walker[thread].walker++;
 
     // 1. Walk the BRDS (sorted by elt then userid) for the passed-in x.
-    while (x == brds[g_brds_walker[thread]].eltid)
+    while (g_brds_walker[thread].walker < BE.num_ratings &&
+           x == brds[g_brds_walker[thread].walker].eltid)
     {
         unsigned short ra1;
         uint32_t user1, user2;
-        user1 = brds[g_brds_walker[thread]].userId;
-        ra1 = brds[g_brds_walker[thread]].rating;
+        user1 = brds[g_brds_walker[thread].walker].userId;
+        ra1 = brds[g_brds_walker[thread].walker].rating;
 
         // 2. Find all the x, y for each user (in the BR, which is sorted by userid then elt).
         // Find the x,y for all user1 in the BR.
+        //
+        // user1's ratings occupy the contiguous segment [br_index[user1],
+        // br_index_end[user1]) of br, sorted by eltid, and we need the first
+        // row with eltid > x. For short segments a linear scan wins
+        // (sequential access beats binary-search probes into the huge br
+        // array); for long segments the binary search wins big — the old
+        // unconditional linear skip was O(segment length) per (user, x)
+        // visit. Same pattern as recgen's seg_lower_bound().
         uint32_t current2ndRow;
-        current2ndRow = br_index[user1];
+        const uint32_t seg_start = br_index[user1];
+        const uint32_t seg_end = br_index_end[user1];
 
-        // Ok, now we're at the first entry in BR that matches userid from brds.
-        // Grab all the ratings for this user, to build up the (x,y) combinations.
-        // First we need to bump the counter to make sure elt y id is > elt x id for the (x,y) pair.
-        while (br[current2ndRow].eltid <= x && current2ndRow < br_limit)
+        // Short segments: linear scan (sequential access beats binary-search
+        // probes into the huge br array). The crossover is around a few
+        // thousand ratings — below that, binary search's ~log2(len) cache
+        // misses cost more than the sequential skip. Verified against real
+        // data: median user segment ~71, p99 ~1200; only the heavy tail
+        // (up to ~32K) benefits from the search.
+        if (seg_end - seg_start <= 4096)
         {
-            current2ndRow++;
+            current2ndRow = seg_start;
+            while (current2ndRow < seg_end && br[current2ndRow].eltid <= x)
+                current2ndRow++;
         }
-        user2 = br[current2ndRow].userId;
+        else
+        {
+            uint32_t lo = seg_start, hi = seg_end;
+            while (lo < hi)
+            {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                if (br[mid].eltid <= x)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            current2ndRow = lo;
+        }
+
+        // If user1's ratings are all <= x and the segment ends the array,
+        // there's nothing left to pair. (The old linear code relied on
+        // br_limit plus the el1 != el2 check below to reach the same result:
+        // the row it stopped on was always x itself, which got skipped.)
+        if (current2ndRow >= BE.num_ratings)
+            user2 = 0;
+        else
+            user2 = br[current2ndRow].userId;
 
         while (user1 == user2)
         {
@@ -126,6 +185,21 @@ void build_pairs(uint32_t thread, uint32_t x)
 
                     // Bump the ratings counter.
                     g_num_rat[thread][el2] = num_rat + 1;
+
+                    // Record el2 in this x's touched list the first time we
+                    // write it (num_rat 0 -> 1), so buildValences() can
+                    // iterate only the touched set and buildValsInit() can
+                    // clear only the touched set. (recgen's g_touched
+                    // pattern.) Each el2 is recorded at most once per x.
+                    if (num_rat == 0)
+                        g_touched[thread][g_touched_count[thread]++] = el2;
+
+                    // When el2's co-rater count first passes the emission
+                    // threshold (3 -> 4), add it to this x's emit list so
+                    // buildValences() sorts and walks only candidates. Each
+                    // el2 crosses the threshold at most once per x.
+                    if (num_rat == RATINGS_THRESH)
+                        g_emit[thread][g_emit_count[thread]++] = el2;
                 } // end if num_rat < MAX_RATN_FOR_VALGEN
             } // end check we're not doing x,x
 
@@ -140,10 +214,62 @@ void build_pairs(uint32_t thread, uint32_t x)
             }
         } // end while user1 == user2
 
-        g_brds_walker[thread]++;
+        g_brds_walker[thread].walker++;
     } // end while we're looking at the same x element id
 }// end build_pairs()
 
+
+//
+// LSD radix sort (8-bit digits) for a per-x emit list, using the thread's
+// scratch buffer. Values are element ids in [1, num_elts], so the pass count
+// follows from num_elts. O(passes * n) with no comparisons or function calls
+// — several times faster than qsort() on these lists, which matters because
+// the sort runs once per x.
+//
+static void radix_sort_u32(uint32_t thread, uint32_t *arr, uint32_t n)
+{
+    if (n <= 1)
+        return;
+
+    uint32_t counts[256];
+    uint32_t *src = arr;
+    uint32_t *dst = g_emit_tmp[thread];
+
+    uint32_t maxval = (uint32_t) BE.num_elts;
+    uint32_t passes = 0;
+    while (maxval > 0)
+    {
+        passes++;
+        maxval >>= 8;
+    }
+
+    for (uint32_t p = 0; p < passes; p++)
+    {
+        const uint32_t shift = 8 * p;
+
+        memset(counts, 0, sizeof(counts));
+        for (uint32_t i = 0; i < n; i++)
+            counts[(src[i] >> shift) & 0xFF]++;
+
+        uint32_t sum = 0;
+        for (uint32_t b = 0; b < 256; b++)
+        {
+            const uint32_t c = counts[b];
+            counts[b] = sum;
+            sum += c;
+        }
+
+        for (uint32_t i = 0; i < n; i++)
+            dst[counts[(src[i] >> shift) & 0xFF]++] = src[i];
+
+        uint32_t *const t = src;
+        src = dst;
+        dst = t;
+    }
+
+    if (src != arr)
+        memcpy(arr, src, (size_t) n * sizeof(uint32_t));
+} // end radix_sort_u32()
 
 //
 // This routine finds a best-fit line that runs throught the (rat1, rat2) datapoints.
@@ -306,7 +432,6 @@ void buildValences(uint32_t thread, uint32_t x)
     uint8_t rat1[MAX_RATN_FOR_VALGEN];
     uint8_t rat2[MAX_RATN_FOR_VALGEN];
 
-    uint32_t elts_walker;
     int i;
     double a, b;
 
@@ -337,21 +462,35 @@ void buildValences(uint32_t thread, uint32_t x)
     el1 = x;
 
     // The idea at this point is that we shouldn't be doing _any_ hunting or rb_finding in here!
-    // Find the first x,y in g_pairs by using walker b/c it may not be the 0th position.
-    // elts_walker is y.
-    for (elts_walker = 1; elts_walker < BE.num_elts; elts_walker++)
-    {
-        // Have we found the next y-value that has at least 1 rating?
-        if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
-    }
+    // Instead of scanning the whole g_num_rat array per x (O(num_elts) per x,
+    // O(num_elts^2) over a run — the old walk), iterate only the candidate
+    // y's build_pairs() collected for this x (those whose co-rater count
+    // passed RATINGS_THRESH). Radix-sort them first so the y's come out
+    // ascending, exactly matching the old scan's order: valences.out stays
+    // byte-identical. (recgen's big_mem.c stage 2 relies on x-groups being
+    // contiguous — which this preserves, since all of an x's valences are
+    // emitted before the next x — and downstream tooling relies on the y
+    // order within them.)
+    uint32_t *const emit = g_emit[thread];
+    const uint32_t emit_count = g_emit_count[thread];
 
-    // Keep going as long as the y-value is less than the max possible.
-    while (elts_walker < BE.num_elts)
+    radix_sort_u32(thread, emit, emit_count);
+
+    for (uint32_t t = 0; t < emit_count; t++)
     {
         uint32_t el2;
         uint8_t num_rat;
-        el2 = elts_walker;
-        num_rat = g_num_rat[thread][elts_walker];
+        el2 = emit[t];
+
+        // The old scan covered elts_walker in [1, num_elts), so a y of exactly
+        // num_elts was never emitted; keep that bound exactly.
+        if (el2 >= BE.num_elts)
+            continue;
+
+        // (The old walk skipped y's with <= RATINGS_THRESH co-raters; the
+        // emit list only contains y's that crossed the threshold, and counts
+        // only grow, so no re-check is needed here.)
+        num_rat = g_num_rat[thread][el2];
 
         // syslog(LOG_INFO, "GH0 el1 %lu, el2 %lu, num_rat %d, thresh %d, index %lu", el1, el2, num_rat, RATINGS_THRESH, index);
 
@@ -359,22 +498,14 @@ void buildValences(uint32_t thread, uint32_t x)
         {
             syslog(LOG_ERR, "In a bad place because num_rat (%d) is bigger than the max (%d).", num_rat, MAX_RATN_FOR_VALGEN);
             syslog(LOG_ERR, "Skipping (%d,%d) and continuing on...", el1, el2);
-
-            // Set up for next pass thru.
-            elts_walker++;
-            for (; elts_walker < BE.num_elts; elts_walker++)
-            {
-                // Have we found the next y-value that has at least 1 rating?
-                if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
-            }
             continue;
         } // end if
 
         for (i = num_rat - 1; i >= 0; i--)
         {
             // Use a single byte for the rating.
-            rat1[i] = g_pairs[thread][elts_walker].rat1[i];
-            rat2[i] = g_pairs[thread][elts_walker].rat2[i];
+            rat1[i] = g_pairs[thread][el2].rat1[i];
+            rat2[i] = g_pairs[thread][el2].rat2[i];
         } // end for loop
 
         int fail_code = 0;
@@ -465,18 +596,11 @@ void buildValences(uint32_t thread, uint32_t x)
                 num_rat, b, a,
                 spear);
             fwrite(out_buffer, strlen(out_buffer), 1, fp2);
-            g_ncv_count[thread]++;
+            g_ncv_count[thread].count++;
         }
         // end CSV-appending
 
-        // Set up for next pass thru.
-        elts_walker++;
-        for (; elts_walker < BE.num_elts; elts_walker++)
-        {
-            // Have we found the next y-value that has at least 1 rating?
-            if (g_num_rat[thread][elts_walker] > RATINGS_THRESH) break;
-        }
-    } // end while there are more pairs to process, using index
+    } // end for loop across emit-list y's
 } // end buildValences()
 
 

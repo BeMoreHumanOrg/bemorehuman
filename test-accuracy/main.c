@@ -1023,14 +1023,16 @@ int main(int argc, char **argv)
                 g_server_location = TEST_LOC_PROD;
                 printf("*** Testing against prod... ***\n");
                 break;
-            case 'r': // for "rating-buckets"
+            case 'r': // -r N: ratings are on a 1..N scale; normalized
+                      // internally to 32 buckets for comparison against the
+                      // 32-bucket valence/rec machinery (see below).
                 if (strtol(optarg, NULL, 10) < 2 || strtol(optarg, NULL, 10) > 32)
                 {
                     printf("Error: the argument for -r should be > 1 and < 33 instead of %s. Exiting. ***\n", optarg);
                     exit(EXIT_FAILURE);
                 }
                 g_ratings_scale = (int) strtol(optarg, NULL, 10);
-                printf("*** Starting test-accuracy with ratings using a %d-bucket scale ***\n", g_ratings_scale);
+                printf("*** Starting test-accuracy: ratings are on a %d-bucket scale; normalized internally to 32 buckets ***\n", g_ratings_scale);
                 break;
             case 's': // for "stage"
                 g_server_location = TEST_LOC_STAGE;
@@ -1039,7 +1041,7 @@ int main(int argc, char **argv)
 
             default:
                 printf("Don't understand. Check args. Need one or more of e, g, j, n, p, r, or s. \n");
-                fprintf(stderr, "Usage: %s [-e | -g | -n num_testing_people | -p | -r ratings_buckets | -s]\n",
+                fprintf(stderr, "Usage: %s [-e | -g | -n num_testing_people | -p | -r inputscale | -s]\n",
                         argv[0]);
                 exit(EXIT_FAILURE);
         } // end switch

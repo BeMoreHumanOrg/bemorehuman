@@ -95,41 +95,40 @@ static void test_spearman(void)
 //
 // Begin thread-specific stuff.
 //
-static uint32_t elts_per_thread;
-
 Rating *br, *brds;       // brds is the Differently Sorted BR
 uint32_t *br_index;      // index into big_rat
+uint32_t *br_index_end;  // one-past-last row of each user's segment in br
+uint32_t *user_seglen;   // rows per user in br
 
+// Per-thread work range: elements [start, end), end exclusive.
+typedef struct {
+    uint32_t id;
+    uint32_t start;
+    uint32_t end;
+} thread_range_t;
 
 // Each thread computes a portion of the g_elements and subsequent valences.
 static void *partial_elements(void *args)
 {
-    uint32_t *myid = (uint32_t *) args;
-    uint32_t el1, start_elt, end_elt;
+    thread_range_t *const range = (thread_range_t *) args;
+    const uint32_t myid = range->id;
+    uint32_t el1;
 
-    syslog(LOG_INFO,"in partial_elements, *myid is %d", *myid);
+    syslog(LOG_INFO, "in partial_elements, thread %u handles elements %u-%u",
+           myid, range->start, range->end > range->start ? range->end - 1 : 0);
 
-    // The +1 is because we start indexing at 1, not 0 for g_elements.
-    start_elt = *myid * elts_per_thread + 1;
-
-    // If we are the last thread we might have a bit more work to do.
-    if (*myid == (NTHREADS - 1))
-        end_elt = (uint32_t) BE.num_elts + 1;
-    else
-        end_elt = start_elt + elts_per_thread; // NOTE: end_elt is the upper exclusive bound
-        
-    // Iterate over the x-valeud-valences
-    for (el1 = start_elt; el1 < end_elt; el1++)
+    // Iterate over the x-valence-valences
+    for (el1 = range->start; el1 < range->end; el1++)
     {
-        buildValsInit(*myid);
+        buildValsInit(myid);
 
         // Build (x,y) elts.
-        build_pairs(*myid, el1);
+        build_pairs(myid, el1);
 
         // Build (x.y) valences & output them to csv.
-        buildValences(*myid, el1);
+        buildValences(myid, el1);
     }
-    close_valence_files(*myid);
+    close_valence_files(myid);
     return (void *) NULL;
 } // end partial_elements()
 
@@ -156,18 +155,21 @@ int main(int argc, char **argv)
     {
         switch (opt)
         {
-            case 'r':   // for "rating-buckets"
+            case 'r':   // -r N: the ratings file is on a 1..N scale. Valgen
+                        // normalizes ratings internally to 32 buckets (see
+                        // big_rat.c) and computes valences in that 32-bucket
+                        // space — valences.out is NOT on the 1..N scale.
                 if (strtol(optarg, NULL, 10) < 2 || strtol(optarg, NULL, 10) > MAX_BUCKETS)
                 {
                     printf("Error: the argument for -r should be > 1 and < 33 instead of %s. Exiting. ***\n", optarg);
                     exit(EXIT_FAILURE);
                 }
                 g_ratings_scale = (uint8_t) atoi(optarg);
-                printf("*** Starting valgen with ratings using a %d-bucket scale ***\n", g_ratings_scale);
+                printf("*** Starting valgen: input ratings are on a %d-bucket scale; normalizing internally to 32 buckets ***\n", g_ratings_scale);
                 goto forreal;
             default:
                 printf("Don't understand. Check args. \n");
-                fprintf(stderr, "Usage: %s [-r ratingsbuckets]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-r inputscale]\n", argv[0]);
                 exit(EXIT_FAILURE);
         } // end switch
     } // end while
@@ -238,6 +240,36 @@ int main(int argc, char **argv)
             syslog(LOG_ERR, "ERROR: Out of memory when creating g_num_rat[%d].", i);
             exit(1);
         }
+
+        // Touched-y list per x: build_pairs() records every y it writes so
+        // buildValsInit() can clear only those, instead of memset-ing the
+        // whole array per x.
+        g_touched[i] = (uint32_t *) calloc((size_t) BE.num_elts + 1, sizeof(uint32_t));
+
+        if (g_touched[i] == 0)
+        {
+            syslog(LOG_ERR, "ERROR: Out of memory when creating g_touched[%d].", i);
+            exit(1);
+        }
+
+        // Emit list per x: the touched y's whose co-rater count passed the
+        // emission threshold; buildValences() radix-sorts and walks only
+        // these. Plus a scratch buffer of the same size for the sort.
+        g_emit[i] = (uint32_t *) calloc((size_t) BE.num_elts + 1, sizeof(uint32_t));
+
+        if (g_emit[i] == 0)
+        {
+            syslog(LOG_ERR, "ERROR: Out of memory when creating g_emit[%d].", i);
+            exit(1);
+        }
+
+        g_emit_tmp[i] = (uint32_t *) calloc((size_t) BE.num_elts + 1, sizeof(uint32_t));
+
+        if (g_emit_tmp[i] == 0)
+        {
+            syslog(LOG_ERR, "ERROR: Out of memory when creating g_emit_tmp[%d].", i);
+            exit(1);
+        }
     } // end for loop across number of threads
 
     // Check if output dir exists and if it doesn't, create it.
@@ -248,16 +280,66 @@ int main(int argc, char **argv)
     }
 
     // Begin multithread support: each thread tackles a portion of the el1 values.
+    //
+    // Element ids are heavily skewed in workload: low ids are popular elements
+    // with many co-raters (measured ~6:1 between the busiest and quietest
+    // equal-count slice on real data), so splitting by element count leaves
+    // most threads idle while the thread holding the popular elts grinds.
+    // Instead, weight each element by the sum of its raters' rating-segment
+    // lengths — a proxy for both build_pairs' skip/scan cost and
+    // buildValences' candidate count — and cut NTHREADS contiguous ranges of
+    // roughly equal weight. Ranges stay contiguous and globally ascending, so
+    // the brds walkers stay monotonic and valences.out stays byte-identical.
+    uint64_t *weights = calloc((size_t) BE.num_elts + 1, sizeof(uint64_t));
+    if (weights == NULL)
+    {
+        syslog(LOG_CRIT, "Out of RAM. Can't allocate weights. Exiting.");
+        exit(-1);
+    }
+
+    // One walk of the brds (sorted by eltid then userid): every row is one
+    // (x, rater) incidence, so summing the rater's segment length per row
+    // gives exactly the sum-of-seglens over the users who rated x.
+    for (uint64_t wr = 0; wr < BE.num_ratings; wr++)
+        weights[brds[wr].eltid] += user_seglen[brds[wr].userId];
+
+    uint64_t total_weight = 0;
+    for (uint64_t e = 1; e <= BE.num_elts; e++)
+        total_weight += weights[e];
+
     pthread_t thread_id[NTHREADS];
-    int thread_args[NTHREADS];
-    
-    // Calculate how many elts to work on in each thread.
-    elts_per_thread = (uint32_t) BE.num_elts / NTHREADS;
-    
+    thread_range_t thread_args[NTHREADS];
+
+    uint32_t e_walker = 1;
+    uint64_t accum = 0;
+    for (i = 0; i < NTHREADS; i++)
+    {
+        thread_args[i].id = (uint32_t) i;
+        thread_args[i].start = e_walker;
+        if (i == (NTHREADS - 1))
+        {
+            // Last thread takes the remainder.
+            thread_args[i].end = (uint32_t) BE.num_elts + 1;
+        }
+        else
+        {
+            const uint64_t cutoff = total_weight * (uint64_t) (i + 1) / (uint64_t) NTHREADS;
+            while (e_walker <= BE.num_elts && accum < cutoff)
+            {
+                accum += weights[e_walker];
+                e_walker++;
+            }
+            thread_args[i].end = e_walker;
+        }
+        syslog(LOG_INFO, "thread %d: elements %u-%u (cumulative weight %" PRIu64 " of %" PRIu64 ")",
+               i, thread_args[i].start,
+               thread_args[i].end > thread_args[i].start ? thread_args[i].end - 1 : 0,
+               accum, total_weight);
+    }
+
     for(i = 0; i < NTHREADS; i++)
     {
         syslog(LOG_INFO,"starting thread %d (should be 0-%d)", i, NTHREADS - 1);
-        thread_args[i] = i;
         pthread_create( &thread_id[i], NULL, partial_elements, &thread_args[i]);
     }
     for(j = 0; j < NTHREADS; j++)
@@ -265,6 +347,8 @@ int main(int argc, char **argv)
         pthread_join(thread_id[j], NULL);
     }
     // End multithread stuff.
+
+    free(weights);
     
     // Clean up
 
@@ -276,6 +360,9 @@ int main(int argc, char **argv)
         // Free the pairs structure we allocated.
         if (g_pairs[i]) free(g_pairs[i]);
         if (g_num_rat[i]) free(g_num_rat[i]);
+        if (g_touched[i]) free(g_touched[i]);
+        if (g_emit[i]) free(g_emit[i]);
+        if (g_emit_tmp[i]) free(g_emit_tmp[i]);
 
         // Build the string for the big cat command.
         sprintf(vname, "%s%d ", "valences.out", i);
@@ -309,7 +396,7 @@ int main(int argc, char **argv)
 
     long int ncv_lines = 0;
     for (i = 0; i < NTHREADS; i++)
-        ncv_lines += (long int) g_ncv_count[i];
+        ncv_lines += (long int) g_ncv_count[i].count;
 
     printf("num_confident_valences is %li\n", ncv_lines);
     syslog(LOG_INFO, "num_confident_valences is %li", ncv_lines);

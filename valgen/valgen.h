@@ -109,10 +109,23 @@ extern void big_rat_pull_from_flat_file(void);
 extern void export_br(void);
 extern Rating *br, *brds;
 
+// Per-thread confident-valence counter, padded to a full cache line: every
+// thread increments its own counter on every emitted valence, so back-to-back
+// uint64_t slots would false-share cache lines between cores.
+typedef struct {
+    uint64_t count;
+    uint64_t pad[7];    // 8 + 7*8 = 64 bytes
+} ncv_counter_t;
+
 // in precursors.c
 extern pair_t *g_pairs[NTHREADS];
 extern uint8_t *g_num_rat[NTHREADS];   // per-element co-rater counts, compact per-thread array
-extern uint64_t g_ncv_count[NTHREADS]; // confident valences emitted per thread
+extern uint32_t *g_touched[NTHREADS]; // y's build_pairs() touched for the current x
+extern uint32_t g_touched_count[NTHREADS]; // number of valid entries in g_touched[]
+extern uint32_t *g_emit[NTHREADS];    // touched y's whose co-rater count passed the emission threshold
+extern uint32_t g_emit_count[NTHREADS]; // number of valid entries in g_emit[]
+extern uint32_t *g_emit_tmp[NTHREADS]; // scratch buffer for the emit-list radix sort
+extern ncv_counter_t g_ncv_count[NTHREADS]; // confident valences emitted per thread
 extern void build_pairs(uint32_t, uint32_t);
 extern void buildValsInit(uint32_t);
 extern void buildValences(uint32_t, uint32_t);
@@ -121,4 +134,6 @@ extern double spearman(int , const uint8_t *);
 
 // in main.c
 extern uint32_t *br_index;
+extern uint32_t *br_index_end;  // one-past-last row of each user's segment in br (valgen-local; not exported)
+extern uint32_t *user_seglen;   // rows per user in br (valgen-local; weights thread partitioning)
 #endif // VALGEN_H
