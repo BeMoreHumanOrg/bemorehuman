@@ -75,17 +75,34 @@
 #define RATING_BANDS 32
 
 //
-// LSD radix sort of packed 64-bit keys, 4 passes of 16 bits each.
+// LSD radix sort of packed 64-bit keys, up to 4 passes of 16 bits each.
 //
 // Keys are packed as (personid << 32) | eltid, both fields unsigned, so sorting the packed keys
 // yields exactly the ordering the old eventcmp() callback produced. Tie order within equal keys
 // doesn't matter: identical (personid, eltid) pairs collapse into a single freq count downstream.
 //
-// keys and tmp must each hold n uint64_t's. After 4 passes (an even number) the sorted data is
-// back in the buffer *keys originally pointed at.
+// Passes whose digit is zero for every key are exact no-ops and get skipped:
+// pass 1 covers the high half of eltid (key bits 16-31) and pass 3 the high
+// half of personid (key bits 48-63), so when the max values fit in 16 bits
+// those passes can't do work. (Passes 0 and 2 cover the low halves, which are
+// essentially always non-zero, so they always run.) LSD radix stays correct
+// without constant digits — they contribute nothing to the ordering.
 //
-static void radix_sort_u64(uint64_t *keys, uint64_t *tmp, uint32_t n)
+// keys and tmp must each hold n uint64_t's. With an even pass count the sorted
+// data ends up back in the buffer keys originally pointed at; with an odd
+// count (e.g. 3 passes after skipping pass 1) it ends up in tmp, so it's
+// copied back for the caller.
+//
+static void radix_sort_u64(uint64_t *keys, uint64_t *tmp, uint32_t n,
+                           uint32_t max_personid, uint32_t max_eltid)
 {
+    const bool run_pass[4] = {
+        true,                        // pass 0: eltid bits 0-15
+        max_eltid >= (1u << 16),    // pass 1: eltid bits 16-31
+        true,                        // pass 2: personid bits 0-15
+        max_personid >= (1u << 16)  // pass 3: personid bits 16-31
+    };
+
     uint32_t *count = (uint32_t *) malloc(65536 * sizeof(uint32_t));
     if (count == NULL)
     {
@@ -93,13 +110,20 @@ static void radix_sort_u64(uint64_t *keys, uint64_t *tmp, uint32_t n)
         exit(-1);
     }
 
+    uint64_t *src = keys;
+    uint64_t *dst = tmp;
+    uint32_t passes_run = 0;
+
     for (int pass = 0; pass < 4; pass++)
     {
+        if (!run_pass[pass])
+            continue;
+
         int shift = pass * 16;
 
         memset(count, 0, 65536 * sizeof(uint32_t));
         for (uint32_t i = 0; i < n; i++)
-            count[(keys[i] >> shift) & 0xFFFF]++;
+            count[(src[i] >> shift) & 0xFFFF]++;
 
         uint32_t sum = 0;
         for (int b = 0; b < 65536; b++)
@@ -110,15 +134,82 @@ static void radix_sort_u64(uint64_t *keys, uint64_t *tmp, uint32_t n)
         }
 
         for (uint32_t i = 0; i < n; i++)
-            tmp[count[(keys[i] >> shift) & 0xFFFF]++] = keys[i];
+            dst[count[(src[i] >> shift) & 0xFFFF]++] = src[i];
 
-        uint64_t *t = keys;
-        keys = tmp;
-        tmp = t;
+        uint64_t *t = src;
+        src = dst;
+        dst = t;
+        passes_run++;
     }
+
+    // Odd pass count: the sorted data is in tmp — copy it back to keys.
+    if (passes_run & 1)
+        memcpy(keys, tmp, (size_t) n * sizeof(uint64_t));
 
     free(count);
 } // end radix_sort_u64()
+
+
+//
+// Parse one NUL-terminated events line into a packed (personid << 32 | eltid)
+// key. Same field semantics as the old strtok/strtol pair: personid up to the
+// first non-digit; eltid after the first tab (0 if no tab is present).
+//
+static uint64_t parse_event_line(const char *line)
+{
+    char *end;
+    long personid_tok = strtol(line, &end, 10);
+    uint64_t key = ((uint64_t) (uint32_t) personid_tok) << 32;
+
+    while (*end != '\0' && *end != '\t')
+        end++;
+
+    if (*end == '\t')
+    {
+        long eltid_tok = strtol(end + 1, NULL, 10);
+        key |= (uint64_t) (uint32_t) eltid_tok;
+    }
+
+    return key;
+} // end parse_event_line()
+
+
+// State threaded through the parse loop for the bounds check and the two
+// sort optimizations (sortedness for skipping the sort, max field values for
+// skipping constant radix digits).
+typedef struct {
+    uint64_t *events;
+    uint32_t num_found;
+    uint32_t num_lines;      // allocated line count, for the bounds check
+    bool sorted;             // have the keys arrived non-decreasing?
+    uint64_t prev_key;
+    uint32_t max_personid;
+    uint32_t max_eltid;
+} parse_state_t;
+
+static void record_event(parse_state_t *st, uint64_t key)
+{
+    st->events[st->num_found] = key;
+    st->num_found++;
+    if (st->num_found > st->num_lines)
+    {
+        syslog(LOG_ERR, "Found more events than we allocated. %u > %u. Exiting.", st->num_found, st->num_lines);
+        exit(-1);
+    }
+
+    // Non-decreasing keys mean (personid, eltid) sorted order — the sort can
+    // be skipped entirely. (Equal keys are fine; ties collapse downstream.)
+    if (st->num_found > 1 && key < st->prev_key)
+        st->sorted = false;
+    st->prev_key = key;
+
+    const uint32_t pid = (uint32_t) (key >> 32);
+    const uint32_t elt = (uint32_t) key;
+    if (pid > st->max_personid)
+        st->max_personid = pid;
+    if (elt > st->max_eltid)
+        st->max_eltid = elt;
+} // end record_event()
 
 int main()
 {
@@ -145,8 +236,12 @@ int main()
     uint32_t num_lines = 0;
     uint32_t num_found = 0;
 
-    strlcpy(fname, BE.working_dir, sizeof(fname));
-    strlcat(fname, "/events.txt", sizeof(fname));
+    // The events input file, from config. Both the line-counting pass and
+    // the parse pass read this one file handle — they used to disagree (the
+    // counting pass read working_dir/events.txt while the parse pass read
+    // BE.events_file), which only worked because the standard config points
+    // both at the same file.
+    strlcpy(fname, BE.events_file, sizeof(fname));
     syslog(LOG_INFO, "fname is ---%s---", fname);
 
     fp = fopen(fname, "r");
@@ -165,81 +260,141 @@ int main()
     }
 
     size_t nread;
+    char last_byte = 0;
+    bool read_any = false;
     while ((nread = fread(cntbuf, 1, cnt_cap, fp)) > 0)
     {
+        read_any = true;
         for (size_t k = 0; k < nread; k++)
         {
             if (cntbuf[k] == '\n')
                 num_lines++;
         }
+        last_byte = cntbuf[nread - 1];
     }
 
-    free(cntbuf);
-    fclose(fp);
+    // A final line without a trailing newline is still a line. Counting it
+    // here keeps the allocation exact for such files (the parse loop used to
+    // write one slot past the allocation for them before bailing out).
+    // NOTE: nread is 0 once the loop exits, so track "did we read anything"
+    // separately.
+    if (read_any && last_byte != '\n')
+        num_lines++;
 
-    syslog(LOG_INFO, "num_lines is %d", num_lines);
+    free(cntbuf);
+
+    syslog(LOG_INFO, "num_lines is %u", num_lines);
     if (0 == num_lines)
     {
-        syslog(LOG_ERR, "Couldn't get the num_lines of input file events.txt. Exiting.");
+        syslog(LOG_ERR, "Couldn't get the num_lines of input file %s. Exiting.", fname);
         exit (-1);
     }
 
-    // Set up events input file.
-    strlcpy(fname, BE.events_file, sizeof(fname));
-    fp = fopen(fname,"r");
-
-    if (NULL == fp)
+    // Rewind the same handle for the parse pass — no close/reopen, and no
+    // chance of the two passes reading different files.
+    if (fseek(fp, 0L, SEEK_SET) != 0)
     {
-        syslog(LOG_ERR, "ERROR: cannot open input file %s", fname);
+        syslog(LOG_ERR, "ERROR: cannot rewind input file %s", fname);
         exit(1);
     }
 
-    // Malloc num_lines packed 64-bit event keys: (personid << 32) | eltid
+    // Malloc num_lines packed 64-bit event keys: (personid << 32) | eltid.
+    // The +1 slot is belt-and-braces for the parse loop's post-write bounds
+    // check (the counting pass above already counts a trailing newline-less
+    // line, so the slack should never be needed).
     uint64_t *events;
-    events = (uint64_t *) malloc(num_lines * sizeof(uint64_t));
+    events = (uint64_t *) malloc(((size_t) num_lines + 1) * sizeof(uint64_t));
     if (events == NULL)
     {
         syslog(LOG_ERR, "Ran out of RAM when allocating events structure with %d elts.", num_lines);
         exit(-1);
     }
 
-    char *line = NULL;
-    size_t line_capacity = 0;
-    ssize_t line_length;
-
-    // Read the input file and populate the packed event keys.
-    while ((line_length = getline(&line, &line_capacity, fp)) != -1)
+    // Parse the file in ~1MB blocks instead of line-by-line getline(): lines
+    // are parsed directly out of the buffer (~2-3x faster on big files), with
+    // any partial line at a block boundary carried over to the next block.
+    // While parsing we also track the max personid/eltid (for skipping
+    // constant radix digits) and whether the keys arrive non-decreasing (a
+    // sorted input lets us skip the sort entirely).
+    size_t pbuf_cap = 1 << 20;
+    char *pbuf = (char *) malloc(pbuf_cap);
+    if (pbuf == NULL)
     {
-        // Is the file coming from linux/unix?
-        if (line_length && (line[line_length - 1] == '\n' || line[line_length - 1] == '\r'))
-            line[--line_length] = '\0';
-        // Is the file coming from windows?
-        if (line_length && (line[line_length - 1] == '\r'))
-            line[--line_length] = '\0';
+        syslog(LOG_ERR, "Ran out of RAM allocating parse buffer. Exiting.");
+        exit(-1);
+    }
 
-        // Parse personid, then eltid after the tab. Same results as the old
-        // strtok/strtol pair for well-formed lines, without strtok's overhead.
-        char *end;
-        long personid_tok = strtol(line, &end, 10);
-        uint64_t key = ((uint64_t) (uint32_t) personid_tok) << 32;
+    parse_state_t st = {
+        .events = events,
+        .num_found = 0,
+        .num_lines = num_lines,
+        .sorted = true,
+        .prev_key = 0,
+        .max_personid = 0,
+        .max_eltid = 0
+    };
 
-        while (*end != '\0' && *end != '\t')
+    size_t carry = 0;   // bytes of a partial line carried at pbuf's front
+
+    for (;;)
+    {
+        size_t nread = fread(pbuf + carry, 1, pbuf_cap - carry, fp);
+        size_t end = carry + nread;
+
+        if (nread == 0 && end > 0)
+        {
+            // EOF with carried bytes: the file's last line has no trailing
+            // newline. Synthesize one so it parses through the same path.
+            pbuf[end] = '\n';
             end++;
-
-        if (*end == '\t')
-        {
-            long eltid_tok = strtol(end + 1, NULL, 10);
-            key |= (uint64_t) (uint32_t) eltid_tok;
         }
 
-        events[num_found] = key;
-        num_found++;
-        if (num_found > num_lines)
+        size_t pos = 0;
+        while (pos < end)
         {
-            syslog(LOG_ERR, "Found more events than we allocated. %d > %d. Exiting.", num_found, num_lines);
-            exit(-1);
+            char *nl = memchr(pbuf + pos, '\n', end - pos);
+            if (nl == NULL)
+                break;   // partial line: carry it to the next block
+
+            size_t line_start = pos;
+            size_t line_len = (size_t) (nl - pbuf) - pos;
+            if (line_len > 0 && pbuf[line_start + line_len - 1] == '\r')
+                line_len--;   // strip CRLF
+            pos = (size_t) (nl - pbuf) + 1;
+
+            // NUL-terminate the line in place (the buffer is scratch) and
+            // parse it. Same field semantics as the old getline loop.
+            pbuf[line_start + line_len] = '\0';
+            record_event(&st, parse_event_line(pbuf + line_start));
         }
-    } // end while more lines to get
+
+        if (nread == 0)
+            break;   // EOF: everything parseable has been parsed
+
+        if (pos < end)
+        {
+            // Carry the partial line to the front of the buffer for the next
+            // block, growing the buffer if a single line exceeds it.
+            if (end - pos == pbuf_cap)
+            {
+                pbuf_cap *= 2;
+                char *np = (char *) realloc(pbuf, pbuf_cap);
+                if (np == NULL)
+                {
+                    syslog(LOG_ERR, "Ran out of RAM growing parse buffer. Exiting.");
+                    exit(-1);
+                }
+                pbuf = np;
+            }
+            memmove(pbuf, pbuf + pos, end - pos);
+            carry = end - pos;
+        }
+        else
+            carry = 0;
+    } // end chunked parse loop
+
+    num_found = st.num_found;
+    free(pbuf);
 
     syslog(LOG_INFO, "We loaded %u events and were expecting %u", num_found, num_lines);
 
@@ -249,15 +404,25 @@ int main()
         exit(-1);
     }
 
-    // Sort keys by personid, then eltid (radix sort on the packed keys).
-    uint64_t *sorted_tmp = (uint64_t *) malloc((num_found ? num_found : 1) * sizeof(uint64_t));
-    if (sorted_tmp == NULL)
+    // Sort keys by personid, then eltid — unless the file already arrived in
+    // that order (checked during parse), in which case the sort is a no-op we
+    // can skip entirely. When it does run, constant-digit passes are skipped
+    // inside radix_sort_u64() based on the max field values.
+    if (st.sorted)
     {
-        syslog(LOG_ERR, "Ran out of RAM allocating radix sort scratch. Exiting.");
-        exit(-1);
+        syslog(LOG_INFO, "events arrived sorted by (personid, eltid); skipping radix sort.");
     }
-    radix_sort_u64(events, sorted_tmp, num_found);
-    free(sorted_tmp);
+    else
+    {
+        uint64_t *sorted_tmp = (uint64_t *) malloc((num_found ? num_found : 1) * sizeof(uint64_t));
+        if (sorted_tmp == NULL)
+        {
+            syslog(LOG_ERR, "Ran out of RAM allocating radix sort scratch. Exiting.");
+            exit(-1);
+        }
+        radix_sort_u64(events, sorted_tmp, num_found, st.max_personid, st.max_eltid);
+        free(sorted_tmp);
+    }
 
     // Set up ratings output file.
     strlcpy(fname, BE.ratings_file, sizeof(fname));
@@ -308,8 +473,12 @@ int main()
         {
             uint32_t elt = (uint32_t) events[j];
 
-            // Do we have a new elt?
-            if (curr_elt != elt)
+            // Do we have a new elt? freq_ind == -1 means "no elt yet" and
+            // must be checked explicitly: eltid 0 is a legitimate value that
+            // the curr_elt == 0 sentinel would otherwise miss, which used to
+            // write freqs[-1] (heap corruption) on blank lines / eltid-0
+            // events.
+            if (freq_ind == -1 || curr_elt != elt)
             {
                 freq_ind++;
                 curr_elt = elt;
