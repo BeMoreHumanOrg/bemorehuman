@@ -255,6 +255,67 @@ static int pop_elt_cmp(const void* p1, const void* p2)
 } // end pop_elt_cmp()
 
 
+//
+// Is arr already sorted by (userId, eltid) ascending? The ratings file from
+// ratgen/normalize.sh arrives in this order, so the first sort is often a
+// no-op we can skip — verified here with one linear pass rather than assumed.
+//
+static bool big_rat_sorted(const Rating *arr, uint64_t n)
+{
+    for (uint64_t i = 1; i < n; i++)
+    {
+        if (arr[i].userId < arr[i - 1].userId)
+            return false;
+        if (arr[i].userId == arr[i - 1].userId && arr[i].eltid < arr[i - 1].eltid)
+            return false;
+    }
+    return true;
+} // end big_rat_sorted()
+
+
+//
+// Stable counting sort of src by eltid into dst: groups rows by eltid
+// ascending and preserves src order within each group. O(n + num_elts) with
+// no comparisons and no temp buffer — dst is written exactly once per row.
+//
+// build_pairs() only needs the eltid grouping (all of an x's co-raters
+// contiguous); within-group order is whatever src order gives. Called with
+// src = file-order g_big_rat, groups come out userId-ascending — the same
+// (eltid, userId) order the comparison sort produced, so brds is
+// byte-identical. counts[] is uint32 because group sizes can't exceed
+// num_ratings, matching the 32-bit index assumptions elsewhere in valgen.
+//
+static void counting_sort_ds_by_elt(const Rating *src, Rating *dst, uint64_t n, uint64_t num_elts)
+{
+    // counts[e] doubles as the running scatter cursor after the prefix sums.
+    uint32_t *counts = calloc((size_t) num_elts + 1, sizeof(uint32_t));
+    if (counts == NULL)
+    {
+        syslog(LOG_CRIT, "Out of RAM. Can't allocate counting-sort counts. Exiting.");
+        exit(-1);
+    }
+
+    for (uint64_t i = 0; i < n; i++)
+        counts[src[i].eltid]++;
+
+    // Prefix sums: counts[e] = start offset of element e's group. Index 0 is
+    // included so corrupt eltid-0 rows, if any, group at the front like the
+    // comparison sort would have.
+    uint32_t sum = 0;
+    for (uint64_t e = 0; e <= num_elts; e++)
+    {
+        const uint32_t c = counts[e];
+        counts[e] = sum;
+        sum += c;
+    }
+
+    for (uint64_t i = 0; i < n; i++)
+        dst[counts[src[i].eltid]++] = src[i];
+
+    free(counts);
+} // end counting_sort_ds_by_elt()
+
+
 static bool ds = false;
 typedef Rating type;      // array type
 #define MAX 64            // stack size for max 2^(64/2) array elements
@@ -422,10 +483,32 @@ void big_rat_pull_from_flat_file(void)
     syslog(LOG_INFO, "Beginning sort of big_rat and big_rat_ds...");
 
     // DO NOT USE QSORT. It's broken for large data sizes that we sometimes use.
+    //
+    // g_big_rat must end up sorted by (userId, eltid) and g_big_rat_ds (brds)
+    // by eltid. The ratings file from ratgen/normalize.sh arrives sorted by
+    // (userId, eltid) already, so verify that (one linear pass) rather than
+    // assuming it: when it holds, g_big_rat needs no sort at all and brds can
+    // be built with a stable counting sort on eltid — O(num_ratings), no
+    // comparisons, no temp buffer — instead of a full comparison sort.
+    // Within-group order is then file order (userId ascending), the same
+    // (eltid, userId) order the comparison sort produced, so brds — and
+    // therefore valences.out — is byte-identical. If the check fails, fall
+    // back to the comparison quicksorts (recgen's verify-the-invariant,
+    // keep-the-fallback pattern).
     start = current_time_millis();
-    quicksort_iterative(g_big_rat, (BE.num_ratings));
-    ds = true;
-    quicksort_iterative(g_big_rat_ds, (BE.num_ratings));
+
+    if (big_rat_sorted(g_big_rat, BE.num_ratings))
+    {
+        counting_sort_ds_by_elt(g_big_rat, g_big_rat_ds, BE.num_ratings, BE.num_elts);
+        syslog(LOG_INFO, "big_rat arrived (userId, eltid)-sorted; brds built by counting sort, no comparison sorts needed.");
+    }
+    else
+    {
+        syslog(LOG_INFO, "big_rat NOT sorted by (userId, eltid); falling back to comparison quicksorts.");
+        quicksort_iterative(g_big_rat, (BE.num_ratings));
+        ds = true;
+        quicksort_iterative(g_big_rat_ds, (BE.num_ratings));
+    }
 
     finish = current_time_millis();
 
