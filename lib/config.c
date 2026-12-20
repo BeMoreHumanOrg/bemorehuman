@@ -352,6 +352,13 @@ cache_check:
         // In this situation we need to generate new valences. But we don't know who called us.
         // We could be in a bad place if recgen called us, and we set num_elts based on new ratings file, but valences are old.
         // Invalidate (remove) valences.out, valence_cache, num_confident_valences.out
+        //
+        // NOTE: This harsh invalidation is deliberate. A new ratings file means
+        // every downstream artifact (valences, caches, recs) is stale, and stale
+        // data would silently produce wrong recommendations — so breaking loudly
+        // here forces the rebuild chain (valgen -> recgen -c/-d -> recgen)
+        // instead of letting old valences linger. Don't "soften" this without a
+        // replacement staleness signal.
 
         // Create the rmetacache.
         if ((fp = fopen(rm_fname, "w")) == NULL)

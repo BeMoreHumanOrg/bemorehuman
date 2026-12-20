@@ -62,6 +62,7 @@ void setup_http_client(const char *host, int port)
         exit(1);
     }
 
+    memset(&client->server_addr, 0, sizeof(client->server_addr));
     client->server_addr.sin_family = AF_INET;
     client->server_addr.sin_port = htons(port);
 
@@ -187,7 +188,10 @@ unsigned long contact_bemorehuman_server(int protocol, int scenario, const char 
     if (connect(client->socket, (struct sockaddr *) &client->server_addr, sizeof(client->server_addr)) < 0)
     {
         perror("Connection Failed");
-        return -1;
+        // Return 0 (not -1): this function's unsigned long return type wraps
+        // -1 to ULONG_MAX, which callers' "0 == len" error checks miss — they
+        // then deserialize a NULL response and crash. 0 is the error signal.
+        return 0;
     }
 
     // Prepare HTTP POST request with specific path
@@ -200,12 +204,30 @@ unsigned long contact_bemorehuman_server(int protocol, int scenario, const char 
              "\r\n"
              "%s", path, server_loc, protocol_string, req_body_len, req_body);
 
-    // Send HTTP request
-    send(client->socket, request, strlen(request), 0);
+    // Send HTTP request — loop over partial sends (a single send() can send
+    // fewer bytes than requested for large bodies, silently truncating).
+    {
+        size_t req_len = strlen(request);
+        size_t total_sent = 0;
+        while (total_sent < req_len)
+        {
+            ssize_t sent = send(client->socket, request + total_sent, req_len - total_sent, 0);
+            if (sent <= 0)
+            {
+                perror("Send failed");
+                return 0;
+            }
+            total_sent += (size_t) sent;
+        }
+    }
     // printf("HTTP request sent:\n%s\n", request);
 
     // Receive server response
-    char buffer[MAX_BUFFER_SIZE] = {0};
+    // (No zero-init needed: buffer[total_bytes_read] is NUL-terminated after
+    // every read, and strstr only runs over bytes already read. The old code
+    // zeroed this 64KB buffer — and a second 64KB headers buffer below — on
+    // every request.)
+    char buffer[MAX_BUFFER_SIZE];
     int total_bytes_read = 0;
     int bytes_read;
     char *header_end = NULL;
@@ -226,22 +248,20 @@ unsigned long contact_bemorehuman_server(int protocol, int scenario, const char 
     if (header_end == NULL)
     {
         printf("Failed to receive complete headers\n");
-        return -1;
+        return 0;
     }
 
     // Calculate header length
     int header_length = header_end - buffer + 4;
 
-    // Extract and print headers
-    char headers[MAX_BUFFER_SIZE] = {0};
-    strncpy(headers, buffer, header_length);
-
-    // Extract Content-Length
-    int content_length_response = extract_content_length(headers);
+    // Extract Content-Length, scanning the headers in place (the old code
+    // copied them to a second 64KB stack buffer first). The real header
+    // precedes any body content, so b_stristr finds it first.
+    int content_length_response = extract_content_length(buffer);
     if (content_length_response < 0)
     {
         printf("Content-Length header not found\n");
-        return -1;
+        return 0;
     }
 
     // Process response body
@@ -249,7 +269,7 @@ unsigned long contact_bemorehuman_server(int protocol, int scenario, const char 
     if (response_body == NULL)
     {
         perror("Failed to allocate memory for body");
-        return -1;
+        return 0;
     }
 
     int body_bytes_read = total_bytes_read - header_length;
@@ -274,8 +294,13 @@ unsigned long contact_bemorehuman_server(int protocol, int scenario, const char 
     // Close the connection (important for keeping the server happy).
     close(client->socket);
 
-    // Recreate the socket for the next request
+    // Recreate the socket for the next request. If this fails, the next
+    // connect() will fail gracefully and report an error.
     client->socket = socket(AF_INET, SOCK_STREAM, 0);
+    if (client->socket < 0)
+    {
+        perror("Socket creation error for next request");
+    }
 
     //cleanup
     return (body_bytes_read);

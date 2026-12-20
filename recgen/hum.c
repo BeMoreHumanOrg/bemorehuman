@@ -81,10 +81,35 @@ void itoa(int n, char s[])
 
 int main(int argc, char *argv[])
 {
+    // Load the config file BEFORE setting up our own logging (load_config_file
+    // opens the log too; our openlog() below then wins). We need it for
+    // BE.recgen_socket_location: the old code hardcoded
+    // /tmp/bemorehuman/recgen.sock when connecting to recgen and ignored the
+    // config entirely, so any non-default recgen_socket_location broke the
+    // hum<->recgen link.
+    load_config_file();
+
+    // Validate the recgen socket path up front: empty, or too long for
+    // sockaddr_un.sun_path, would otherwise only fail per-request.
+    if (BE.recgen_socket_location[0] == '\0')
+    {
+        fprintf(stderr, "Config has no recgen_socket_location. Exiting. ***\n");
+        exit(EXIT_FAILURE);
+    }
+    {
+        struct sockaddr_un probe;
+        if (strlen(BE.recgen_socket_location) >= sizeof(probe.sun_path))
+        {
+            fprintf(stderr, "recgen_socket_location %s is too long for a UNIX socket path. Exiting. ***\n",
+                    BE.recgen_socket_location);
+            exit(EXIT_FAILURE);
+        }
+    }
+
     // Set up logging.
     openlog(LOG_HUM_STRING, LOG_PID, LOG_LOCAL0);
     setlogmask(LOG_UPTO (HUM_LOG_MASK));
-    syslog(LOG_INFO, "*** Begin hum invocation.");
+    syslog(LOG_INFO, "*** Begin hum invocation. recgen socket: %s", BE.recgen_socket_location);
 
     // Use getopt to help manage the options on the command line.
     int opt;
@@ -247,11 +272,14 @@ int main(int argc, char *argv[])
             // Construct server address and make socket
             int sockfd;
 
-#if defined(__linux__) 
-            struct sockaddr_un process_address = {AF_UNIX, "/tmp/bemorehuman/recgen.sock"};
-#else
-            struct sockaddr_un process_address = {0, AF_UNIX, "/tmp/bemorehuman/recgen.sock"};
-#endif
+            // The recgen UNIX socket from the config (recgen_socket_location)
+            // — recgen binds this same path. (The old code hardcoded
+            // /tmp/bemorehuman/recgen.sock here, ignoring the config.)
+            struct sockaddr_un process_address;
+            memset(&process_address, 0, sizeof(process_address));
+            process_address.sun_family = AF_UNIX;
+            strlcpy(process_address.sun_path, BE.recgen_socket_location, sizeof(process_address.sun_path));
+
             sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
             if (sockfd < 0) {
                 perror("Error creating socket for connecting to recgen.");

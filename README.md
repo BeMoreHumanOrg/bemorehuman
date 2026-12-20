@@ -328,13 +328,16 @@ This dir is specified as "working_dir" in the /etc/bemorehuman/bemorehuman.conf 
       cp ratings.out /opt/bemorehuman
       cp movies.csv /opt/bemorehuman/product.csv
 
-- Copy and run "normalize.sh" in /opt/bemorehuman. This script will ensure the movie ids are in sequence,
-  which is important. This script also creates a little translation file so you can match original Grouplens
+- Run "normalize" in /opt/bemorehuman. This tool will ensure the movie ids are in sequence,
+  which is important. It also creates a little translation file so you can match original Grouplens
   id's to new bemorehuman id's. This file is called bmhid-otherid.out
 
       cd /opt/bemorehuman
-      cp ~/src/bemorehuman/valgen/normalize.sh .
-      ./normalize.sh                          # takes about a minute  
+      normalize ratings.out product.csv      # takes a few seconds
+
+  (The tool's source is valgen/normalize.c, superseding the old valgen/normalize.sh,
+   which is kept for reference. Use "normalize -o FILE" to write the normalized ratings
+   somewhere other than replacing the input, and "normalize --help" for all options.)
 
 - Now the Movielens data is ready to be run through bemorehuman.
 

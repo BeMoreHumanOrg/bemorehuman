@@ -83,6 +83,13 @@ done
 shift $((OPTIND-1))
 [ "$1" = "--" ] && shift
 
+# Warn about extra positional arguments: they're ignored, which is how
+# "-s 10 t 20" (missing dash on -t) silently skips the test-accuracy run.
+if [ $# -gt 0 ]; then
+    echo "WARNING: ignoring extra argument(s): $*"
+    echo "         (options need a leading dash, e.g. -t 20)"
+fi
+
 # If required variables aren't set, show help and exit.
 unset MISSING_PARAM
 if [ -z ${scale} ]; then

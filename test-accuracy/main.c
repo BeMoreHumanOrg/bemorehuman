@@ -145,7 +145,12 @@ static void json_serialize(const int scenario, const void *data, char **body_con
             //    printf("JSON out test: ---%s---\n", json); // {"name":"Mash","star":4,"hits":[2,2,1,3]}
             break;
         }
-        default: return;
+        default:
+            // Unknown scenario: report emptiness rather than leaving the
+            // caller's outputs uninitialized.
+            *body_content = NULL;
+            *body_len = 0;
+            return;
     } // end switch across request types
 
     *body_content = json;
@@ -477,8 +482,9 @@ void TestAccuracy(void)
     double squared, sum_squares = 0.0, rmse = 0.0, xobs = 0.0, nrmse;
     int num_sum_squares = 0;
 
-    srand((unsigned int) time(NULL));
-    unsigned int random;
+    // NOTE: no srand()/rand() here — all randomness comes from random_uint()
+    // (OpenSSL). The old srand() call was dead code.
+    unsigned int rand_rating;
     double random_avg = 0.0;
     // Begin loading ratings.
     // Create the big_rat.
@@ -590,8 +596,16 @@ void TestAccuracy(void)
 
     // begin loading of elements.out which is file of the form: elementid,elementname  (on each line)
 
-    // plan is to malloc the size of the band name when filling array
-    char * elements[BE.num_elts + 1];  // + 1 b/c id's start at 1
+    // Heap-allocated and zeroed (+ 1 b/c id's start at 1): a stack VLA of
+    // this size overflows for datasets with ~1M elements, and zero-init means
+    // elements missing from the file print as "(null)" instead of garbage
+    // pointers fed to printf("%s").
+    char **elements = (char **) calloc((size_t) BE.num_elts + 1, sizeof(char *));
+    if (elements == NULL)
+    {
+        printf("FATAL ERROR: Out of memory when creating elements.\n");
+        exit(-1);
+    }
 
     // Read the elements file
     strlcpy(file_to_open, BE.working_dir, sizeof(file_to_open));
@@ -615,6 +629,16 @@ void TestAccuracy(void)
         token = strtok(line, search);
         eltid = atoi(token);
 
+        // Bounds-check: an eltid outside 1..num_elts would write past the
+        // elements array.
+        if (eltid < 1 || (uint64_t) eltid > BE.num_elts)
+        {
+            printf("WARNING: elements.out has eltid %d out of range 1-%" PRIu64 "; skipping line.\n",
+                   eltid, BE.num_elts);
+            i++;
+            continue;
+        }
+
         token = strtok(NULL, search);
         if (NULL != token)
         {
@@ -631,13 +655,28 @@ void TestAccuracy(void)
     fclose(elts_file);
     // end loading of elements.out which is file of the form: elementid,elementname  (on each line)
 
-    // At this point we can use g_big_rat_index for people id numbers. And we can use the g_big_rat to get ratings.
-    int userids[g_num_testing_people];
+    // At this point we can use the g_big_rat to get ratings.
+    //
+    // Heap-allocated (VLAs of these sizes would overflow the stack for large
+    // -n), and the -g group override is applied BEFORE sizing the arrays —
+    // the old code sized userids[] by g_num_testing_people first and then
+    // overwrote it with 4 under -g, writing past a zero-sized VLA when -g was
+    // given without -n.
+    if (g_group_test)
+        g_num_testing_people = 4;
+
+    int *userids = (int *) malloc(g_num_testing_people * sizeof(int));
+    double *avg_diff = (double *) calloc(g_num_testing_people, sizeof(double));
+    int *avg_diff_num_found = (int *) calloc(g_num_testing_people, sizeof(int));
+    if (userids == NULL || avg_diff == NULL || avg_diff_num_found == NULL)
+    {
+        printf("FATAL ERROR: Out of memory when creating testing arrays.\n");
+        exit(-1);
+    }
 
     // Are we testing for a specific group of people?
     if (g_group_test)
     {
-        g_num_testing_people = 4;
         userids[0] = 3071;
         userids[1] = 5218;
         userids[2] = 8099;
@@ -646,13 +685,11 @@ void TestAccuracy(void)
     {
         for (i = 0; i < g_num_testing_people; i++)
         {
-            random = random_uint((unsigned int) BE.num_people + 1);
-            userids[i] = (int) random;
+            // [1, num_people]: userid 0 has no ratings (and its index entry
+            // is never populated), so don't pick it.
+            userids[i] = (int) (random_uint((unsigned int) BE.num_people) + 1);
         }
     }
-
-    double avg_diff[g_num_testing_people];
-    int avg_diff_num_found[g_num_testing_people];
     int *needle_timings = (int*)malloc(1 * sizeof(int)); // just setting this up for reallocs later
 
     // 0) iterate over the users
@@ -667,10 +704,43 @@ void TestAccuracy(void)
                floor(100 * (double) userCounter / (double) g_num_testing_people));
 
         num_held_back = 0;
-        numrows = 0;
-        for (i = 0; i < num_ratings_read; i++)
-            if (g_big_rat[i].userid == userid)
-                numrows++;
+
+        // Find this user's segment in g_big_rat (sorted by userid, then
+        // elementid) with binary searches instead of scanning all num_ratings
+        // rows per user. A missing user yields an empty segment (start ==
+        // end), which we skip below — the old code trusted
+        // g_big_rat_index[userid] blindly, and entries for users absent from
+        // the ratings file are uninitialized garbage in the exported index.
+        uint64_t seg_start, seg_end;
+        {
+            uint64_t lo = 0, hi = num_ratings_read;
+            while (lo < hi)   // lower bound: first row with userid >= target
+            {
+                uint64_t mid = lo + (hi - lo) / 2;
+                if (g_big_rat[mid].userid < userid)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            seg_start = lo;
+            hi = num_ratings_read;
+            while (lo < hi)   // upper bound: first row with userid > target
+            {
+                uint64_t mid = lo + (hi - lo) / 2;
+                if (g_big_rat[mid].userid <= userid)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            seg_end = lo;
+        }
+        numrows = seg_end - seg_start;
+
+        if (numrows == 0)
+        {
+            printf("WARNING: userid %u has no ratings in big_rat (skipping).\n", userid);
+            continue;
+        }
 
         // Begin preparing recs request.
         size_t len;
@@ -691,7 +761,7 @@ void TestAccuracy(void)
 
         // Iterate over the ratings for this user.
         // NOTE: old protobuf had a cap of 200
-        size_t starter = g_big_rat_index[userid];
+        const size_t starter = (size_t) seg_start;
 	    for (i = 0; i < (numrows < 200 ? numrows : 200); i++)
         {
             curelement_int = g_big_rat[starter + i].elementid;
@@ -753,12 +823,19 @@ void TestAccuracy(void)
         if (0 == len)
         {
             printf("ERROR: length of response from recs call is 0. Check server logs.\n");
-            return;
+            exit(EXIT_FAILURE);
         }
 
         // this is a deserialize part
         char *status = NULL;
-        protocol->deserialize(SCENARIO_RECS, raw_response, &status, len);
+        // The recs scenario is timing-only — its predictions are unused, but
+        // free what deserialize() allocated (the old code leaked all of it).
+        prediction_t *recs_preds = (prediction_t *) protocol->deserialize(SCENARIO_RECS, raw_response, &status, len);
+        free(recs_preds);
+        free(raw_response);
+        raw_response = NULL;
+        free(status);
+        status = NULL;
 
         //
         // Scenario: /event
@@ -789,11 +866,12 @@ void TestAccuracy(void)
                 if (0 == len)
                 {
                     printf("ERROR: length of response from event call is 0. Check server logs.\n");
-                    return;
+                    exit(EXIT_FAILURE);
                 }
 
                 protocol->deserialize(SCENARIO_EVENT, raw_response, &status, len);
                 free(raw_response);
+                raw_response = NULL;
 
                 // Must check for NULL
                 if (NULL == status)
@@ -805,6 +883,8 @@ void TestAccuracy(void)
                 // Print the data contained in the message.
                 printf("status from event response is ---%s---\n", status);
                 assert(! strcmp(status, "ok"));
+                free(status);
+                status = NULL;
             } // end for loop over num_held_back
         } // end if we want to test the /event call
 
@@ -821,28 +901,38 @@ void TestAccuracy(void)
         diff_total = 0.0;
         prediction_t *deserialized_data;
 
-        // Save the timings so we can sort and get median
-        void *tmp = (int*)realloc(needle_timings, total_held_back * sizeof(int));
-        if (NULL == tmp)
+        // Save the timings so we can sort and get median. (Guard the realloc:
+        // realloc(ptr, 0) may free and return NULL, which the old code
+        // misreported as an out-of-memory error when the first user had no
+        // held-back ratings.)
+        if (total_held_back > 0)
         {
-            free(needle_timings);
-            printf("Can't realloc. Exiting.\n");
-            exit (-1);
+            void *tmp = (int*)realloc(needle_timings, total_held_back * sizeof(int));
+            if (NULL == tmp)
+            {
+                free(needle_timings);
+                needle_timings = NULL;
+                printf("Can't realloc. Exiting.\n");
+                exit (-1);
+            }
+            else
+            {
+                needle_timings = tmp;
+            }
         }
-        else
-        {
-            needle_timings = tmp;
-        }
+
+        // One reusable request item for the whole needle loop (the serializer
+        // copies what it needs into the body); the old code malloc'd one per
+        // needle and never freed it.
+        rating_item_t one_ri;
 
         // We need to call dynamic scan num_held_back times.
         for (i = 0; i < num_held_back; i++)
         {
-            rating_item_t *one_ri = malloc(sizeof(rating_item_t));
-            one_ri->elementid = (uint32_t) held_back[i];
-            // wrong one_ri->elementid = (uint32_t) i + 1;
+            one_ri.elementid = (uint32_t) held_back[i];
 
             rr.personid = (uint32_t) userids[userCounter];
-            rr.ratings_list = one_ri;
+            rr.ratings_list = &one_ri;
 
             protocol->serialize(SCENARIO_SINGLEREC, &rr, (char **) &body, &body_length);
 
@@ -860,13 +950,32 @@ void TestAccuracy(void)
 
             free(body);
             recval = 0;
-            deserialized_data = protocol->deserialize(SCENARIO_SINGLEREC, raw_response, &status, len);
+            if (0 == len)
+            {
+                // Server hiccup: count this needle as "not found" rather than
+                // deserializing a NULL response (the old code crashed here).
+                printf("WARNING: length of response from singlerec call is 0 for elt %d; counting as not found.\n",
+                       held_back[i]);
+            }
+            else
+            {
+                deserialized_data = (prediction_t *) protocol->deserialize(SCENARIO_SINGLEREC, raw_response, &status, len);
 
-            // unpack deserialized_data to get the recval
-            if (deserialized_data) recval = deserialized_data->rating;
+                // unpack deserialized_data to get the recval
+                if (deserialized_data) recval = deserialized_data->rating;
+                free(deserialized_data);
+            }
+            free(raw_response);
+            raw_response = NULL;
+            free(status);
+            status = NULL;
 
+            // Bounds-checked elt name; elements[] is zeroed, so a missing
+            // name prints as "(null)" instead of dereferencing garbage.
+            const char *elt_name = ((held_back[i] >= 1 && (size_t) held_back[i] <= BE.num_elts)
+                                    ? elements[held_back[i]] : NULL);
             printf("For user %u holding back elt \"%-32s\", id %6d, rating %3d, recval %3d, delta %3d\n",
-                   userid, elements[held_back[i]], held_back[i], ratings[i], recval, abs(recval - ratings[i]));
+                   userid, elt_name ? elt_name : "(null)", held_back[i], ratings[i], recval, abs(recval - ratings[i]));
 
             // add an if check here to see if bemorehuman said anything about this one. 0 or -1 maybe? Dunno.
             if (recval > 0)
@@ -875,9 +984,9 @@ void TestAccuracy(void)
                 diff_total += abs(ratings[i] - recval);
 
                 // Make a random number
-                random = random_uint((unsigned) g_ratings_scale) + 1;
+                rand_rating = random_uint((unsigned) g_ratings_scale) + 1;
 
-                random_avg += abs(ratings[i] - (int) random);
+                random_avg += abs(ratings[i] - (int) rand_rating);
 
                 squared = pow((ratings[i] - recval), 2);
                 sum_squares += squared;
@@ -896,14 +1005,19 @@ void TestAccuracy(void)
                num_held_back - (unsigned long) num_found);
 
         // print some summary info
-        avg_diff[userCounter] = diff_total / num_found;
-        avg_diff_num_found[userCounter] = num_found;
-        printf("For the user %u we are on average %f away for the elts we held back\n", userid, avg_diff[userCounter]);
-
-        // if no elts found, mark it for later removal from calculations.
-        if (0 == num_found)
+        // (Check num_found BEFORE dividing — the old code divided first and
+        // overwrote the resulting NaN with 999 afterwards.)
+        if (num_found > 0)
         {
+            avg_diff[userCounter] = diff_total / (double) num_found;
+            avg_diff_num_found[userCounter] = num_found;
+            printf("For the user %u we are on average %f away for the elts we held back\n", userid, avg_diff[userCounter]);
+        }
+        else
+        {
+            // no elts found: mark for exclusion from the averages below
             avg_diff[userCounter] = 999;
+            avg_diff_num_found[userCounter] = 0;
         }
     } // end iterating over the users
 
@@ -916,8 +1030,13 @@ void TestAccuracy(void)
 
 
     // 8) collate & print results
+    // NOTE: don't mutate g_num_testing_people in this loop (the old code did,
+    // which shrank the bound mid-iteration and skipped the remaining users,
+    // leaving their avg_diff entries unvisited); count users-with-data
+    // separately instead.
     double overall_avg = 0.0;
     int sum_num_found = 0;
+    size_t users_with_data = 0;
     for (i = 0; i < g_num_testing_people; i++)
     {
         if (avg_diff[i] < 999)
@@ -925,50 +1044,78 @@ void TestAccuracy(void)
             // We need to not take simple average but rather the weighted average
             overall_avg += avg_diff[i] * avg_diff_num_found[i];
             sum_num_found += avg_diff_num_found[i];
-        } else
-        {
-            // bad data! no elts found for this person
-            g_num_testing_people--;
+            users_with_data++;
         }
+        // else: bad data — no elts found for this person; excluded from the
+        // averages below
     }
 
 
-    // Sort needle_timings[num_held_back].
-    qsort(needle_timings, total_held_back, sizeof(int), needle_compare);
+    // Sort needle_timings. total_held_back can be 0 (every tested user had
+    // fewer than 2 ratings) — guard the median/average rather than dividing
+    // by zero or reading needle_timings[0] of a zero-sized buffer.
+    if (total_held_back > 0)
+    {
+        qsort(needle_timings, total_held_back, sizeof(int), needle_compare);
 
-    // Now the midpoint is the median timing.
-    printf("Median timing for needle-in-haystack recs used to determine MAE: %d micros.\n",
-        needle_timings[total_held_back / 2]);
+        // Now the midpoint is the median timing.
+        printf("Median timing for needle-in-haystack recs used to determine MAE: %d micros.\n",
+            needle_timings[total_held_back / 2]);
 
-    // Show the average timing, too.
-    int avg_time_per_needle = total_time_needle / total_held_back;
-    printf("Average timing for needle-in-haystack recs used to determine MAE: %d micros.\n", avg_time_per_needle);
+        // Show the average timing, too.
+        int avg_time_per_needle = (int) (total_time_needle / (long long) total_held_back);
+        printf("Average timing for needle-in-haystack recs used to determine MAE: %d micros.\n", avg_time_per_needle);
+    }
+    else
+    {
+        printf("No held-back ratings to time this run.\n");
+    }
 
     // Now show some accuracy numbers.
-    overall_avg = overall_avg / (double) sum_num_found;
+    if (sum_num_found > 0)
+    {
+        overall_avg = overall_avg / (double) sum_num_found;
 
-    printf(
-        "\n**Across all %zu users we're evaluating, Mean Absolute Error (MAE) is %f, or %f percent for the ones we held back\n",
-        g_num_testing_people, overall_avg, (double) 100 * overall_avg / g_ratings_scale);
+        printf(
+            "\n**Across all %zu users we're evaluating, Mean Absolute Error (MAE) is %f, or %f percent for the ones we held back\n",
+            users_with_data, overall_avg, (double) 100 * overall_avg / g_ratings_scale);
+    }
+    else
+    {
+        printf("\nNo predictions were found for any held-back elt; no MAE this run.\n");
+    }
 
-    random_avg = random_avg / total_held_back;
-    printf("Across all %zu users we're evaluating, random recs have MAE of %f.\n", g_num_testing_people, random_avg);
+    // Random baseline: random_avg accumulates over the SAME held-back elts the
+    // MAE covers (those with a prediction), so divide by that count — not by
+    // total_held_back — or the baseline is unfairly deflated.
+    if (sum_num_found > 0)
+    {
+        random_avg = random_avg / (double) sum_num_found;
+        printf("Across all %zu users we're evaluating, random recs have MAE of %f.\n", users_with_data, random_avg);
+    }
 
 
     // compute the rmse!
     if (0 != num_sum_squares)
+    {
         rmse = sum_squares / num_sum_squares;
-    rmse = sqrt(rmse);
+        rmse = sqrt(rmse);
 
-    // compute the nrmse, normalized to the mean of the observed data
-    xobs = xobs / num_sum_squares;
-    nrmse = rmse / xobs;
+        // compute the nrmse, normalized to the mean of the observed data
+        xobs = xobs / num_sum_squares;
+        nrmse = rmse / xobs;
+    }
+    else
+    {
+        rmse = 0.0;
+        nrmse = 0.0;
+    }
 
     printf("Overall RMSE for this run is %f\n", rmse);
     printf("Total held back: %d\n", total_held_back);
-    printf("Num_found is: %d\n", num_found);
+    printf("Num_found is: %d\n", sum_num_found);
     printf("Overall NRMSE for this run is %f\n", nrmse);
-    printf("g_num_testing_people is: %zu\n\n", g_num_testing_people);
+    printf("g_num_testing_people is: %zu\n\n", users_with_data);
 
     if (5 == g_ratings_scale)
         printf("num1 is %d, num2 is %d, num3 is %d, num4 is %d, num5 is %d\n", num1, num2, num3, num4, num5);
@@ -978,6 +1125,18 @@ void TestAccuracy(void)
             num1, num2, num3, num4, num5, num6, num7, num8, num9, num10);
 
     // clean up
+    for (i = 1; i <= (size_t) BE.num_elts; i++)
+        free(elements[i]);
+    free(elements);
+    free(userids);
+    free(avg_diff);
+    free(avg_diff_num_found);
+    free(needle_timings);
+    free(g_big_rat);
+    g_big_rat = NULL;
+    free(g_big_rat_index);
+    g_big_rat_index = NULL;
+
     cleanup_http_client();
 } // end testAccuracy()
 
@@ -1046,6 +1205,15 @@ int main(int argc, char **argv)
                 exit(EXIT_FAILURE);
         } // end switch
     } // end while
+
+    // -n and -g are both optional per the usage string, but with neither the
+    // run has zero testing people and the summary math divides by zero. Fail
+    // early with a clear message instead.
+    if (!g_group_test && g_num_testing_people == 0)
+    {
+        printf("No testing people specified. Use -n <num_testing_people> or -g for the hard-coded group. Exiting. ***\n");
+        exit(EXIT_FAILURE);
+    }
 
     TestAccuracy();
 

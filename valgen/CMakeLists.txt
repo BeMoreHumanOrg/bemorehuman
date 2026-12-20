@@ -73,3 +73,17 @@ target_link_libraries(${PROJECT_NAME} m pthread bmh)
 install(TARGETS ${PROJECT_NAME}
         RUNTIME DESTINATION bin
         )
+
+# normalize: a standalone prep tool for explicit-ratings datasets (e.g.
+# MovieLens) — turns a raw ratings file into sequentially-numbered bmhids and
+# writes bmhid-otherid.out / elements.out for the pipeline. It supersedes the
+# old normalize.sh (kept for reference). Separate target: no libbmh dependency.
+add_executable(normalize normalize.c)
+
+set(NORMALIZE_COMPILE_FLAGS "${COMPILE_FLAGS} -O3")
+set(NORMALIZE_COMPILE_FLAGS "${NORMALIZE_COMPILE_FLAGS} -Wall -Wextra")
+set_source_files_properties(normalize.c PROPERTIES COMPILE_FLAGS "${NORMALIZE_COMPILE_FLAGS}")
+
+install(TARGETS normalize
+        RUNTIME DESTINATION bin
+        )
